@@ -112,3 +112,14 @@ and restored login before enabling private access; that switch is deliberate.
 `--allow-file-edits` (zusammen mit `--allow-writes`) bietet `write_name_dates_to_files` an: Das Aufnahmedatum aus dem
 Dateinamen wird mit `exiftool` in JPEG-Dateien geschrieben (vorher Kopie nach `~/.mhphotos-lightroom-mcp/file-backups`).
 `brew install exiftool` ist nötig. `--no-allow-file-edits` nimmt es wieder weg.
+
+## Updating an installed Mac
+
+```sh
+/path/to/mhphotos-lightroom-mcp/scripts/update-mac.sh
+```
+
+Works from any directory: it pulls the latest `main` into its own checkout (fast-forward only, and only when the
+checkout is on `main`) and runs `rebuild-mac.sh --apply --start` with the settings saved by the last rebuild.
+Restarting the service ends a running catalog check, so it asks first (`--yes` skips the question). Afterwards
+reload the plug-in in Lightroom's Plug-in Manager.
