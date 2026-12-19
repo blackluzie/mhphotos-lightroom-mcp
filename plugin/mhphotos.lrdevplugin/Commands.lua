@@ -1345,6 +1345,201 @@ function Commands.merge_keywords(args)
   return { moved = #work, remaining = remaining, target = target.path }
 end
 
+-- ---------------------------------------------------------------- JPEG+RAW pairs (0.1.31)
+-- Which photos sit in a normal collection or a published one: asked before JPEGs next to their RAW are put up
+-- for removal, because a JPEG in an album (or online) must not vanish unnoticed. The collections are walked
+-- once (smart collections and the review sets of this server left out) and the result is reused for a while.
+local USAGE_TTL = 120
+local MAX_USAGE_IDS = 2000
+local MAX_PAIRS = 100
+local usageCache
+
+local function usageEntry(map, photo)
+  local key = photo.localIdentifier
+  local e = map[key]
+  if not e then e = { collections = {}, objects = {}, published = {} }; map[key] = e end
+  return e
+end
+
+local function walkUsage(parent, prefix, map, ignore)
+  for _, c in ipairs(parent:getChildCollections() or {}) do
+    local smart = c.isSmartCollection and c:isSmartCollection()
+    if not smart then
+      local name = prefix .. c:getName()
+      for _, p in ipairs(c:getPhotos() or {}) do
+        local e = usageEntry(map, p)
+        e.collections[#e.collections + 1] = name
+        e.objects[#e.objects + 1] = c
+      end
+    end
+  end
+  for _, set in ipairs(parent:getChildCollectionSets() or {}) do
+    local name = set:getName()
+    if not (prefix == '' and ignore[name]) then walkUsage(set, prefix .. name .. '/', map, ignore) end
+  end
+end
+
+local function walkPublished(parent, prefix, map)
+  for _, c in ipairs(parent:getChildCollections() or {}) do
+    local name = prefix .. c:getName()
+    for _, p in ipairs(c:getPhotos() or {}) do
+      local e = usageEntry(map, p)
+      e.published[#e.published + 1] = name
+    end
+  end
+  for _, set in ipairs(parent:getChildCollectionSets() or {}) do
+    walkPublished(set, prefix .. set:getName() .. '/', map)
+  end
+end
+
+local function usageMap(ignoreSets, refresh)
+  local key = table.concat(ignoreSets or {}, '\n')
+  local now = os.time()
+  if not refresh and usageCache and usageCache.key == key and now - usageCache.at <= USAGE_TTL then
+    return usageCache
+  end
+  local ignore = {}
+  for _, name in ipairs(ignoreSets or {}) do ignore[name] = true end
+  local cat, map = catalog(), {}
+  walkUsage(cat, '', map, ignore)
+  local okP, errP = LrTasks.pcall(function()
+    for _, service in ipairs(cat:getPublishServices() or {}) do
+      walkPublished(service, service:getName() .. '/', map)
+    end
+  end)
+  usageCache = { key = key, at = now, map = map, publishedError = not okP and tostring(errP) or nil }
+  return usageCache
+end
+
+local function clip(list, n)
+  local out = {}
+  for i = 1, math.min(#list, n) do out[i] = list[i] end
+  return out
+end
+
+-- args: photo_ids (max 2000), ignore_sets (top-level collection sets to leave out), refresh.
+-- Returns usage = { id = { collections = {names}, published = {names} } } only for photos that are in one.
+function Commands.pair_usage(args)
+  local ids = args.photo_ids or {}
+  if #ids == 0 or #ids > MAX_USAGE_IDS then error('1-' .. MAX_USAGE_IDS .. ' photo_ids required', 0) end
+  local cache = usageMap(args.ignore_sets, args.refresh == true)
+  local cat, usage, missing, hits = catalog(), {}, 0, 0
+  for _, id in ipairs(ids) do
+    local p = cat:findPhotoByUuid(id)
+    if not p then
+      missing = missing + 1
+    else
+      local e = cache.map[p.localIdentifier]
+      if e then
+        hits = hits + 1
+        usage[id] = { collections = clip(e.collections, 50), published = clip(e.published, 10) }
+      end
+    end
+  end
+  return { usage = usage, in_use = hits, missing = missing, published_error = cache.publishedError }
+end
+
+local function labelOf(photo)
+  local v = photo:getRawMetadata('colorNameForLabel')
+  if v == nil or v == '' or v == 'none' or v == 'grey' then return nil end
+  return v
+end
+
+local function textOf(photo, key)
+  local v = photo:getFormattedMetadata(key)
+  if type(v) ~= 'string' or v == '' then return nil end
+  return v
+end
+
+local function keywordKey(kw) return kw.localIdentifier or kw:getName() end
+
+-- What the RAW would take over from its JPEG. Nothing on the RAW is lowered or overwritten: stars only go
+-- up, a label, pick flag, title or caption is only set where the RAW has none, keywords and albums are added.
+local function pairPlan(jpg, raw, withCollections, cache)
+  local plan = { before = {} }
+  local jr, rr = tonumber(jpg:getRawMetadata('rating')) or 0, tonumber(raw:getRawMetadata('rating')) or 0
+  if jr > rr then plan.rating = jr; plan.before.rating = rr end
+  if jpg:getRawMetadata('pickStatus') == 1 and (raw:getRawMetadata('pickStatus') or 0) == 0 then
+    plan.flag = 'picked'; plan.before.flag = 'none'
+  end
+  local jl = labelOf(jpg)
+  if jl and not labelOf(raw) then plan.label = jl; plan.before.label = 'none' end
+  for _, key in ipairs({ 'title', 'caption' }) do
+    local v = textOf(jpg, key)
+    if v and not textOf(raw, key) then plan[key] = v; plan.before[key] = '' end
+  end
+  local have = {}
+  for _, kw in ipairs(raw:getRawMetadata('keywords') or {}) do have[keywordKey(kw)] = true end
+  local kws, names = {}, {}
+  for _, kw in ipairs(jpg:getRawMetadata('keywords') or {}) do
+    if not have[keywordKey(kw)] then kws[#kws + 1] = kw; names[#names + 1] = kw:getName() end
+  end
+  if #kws > 0 then plan.keywordObjects = kws; plan.keywords = names end
+  if withCollections then
+    local je, re = cache.map[jpg.localIdentifier], cache.map[raw.localIdentifier]
+    local inRaw = {}
+    for _, name in ipairs(re and re.collections or {}) do inRaw[name] = true end
+    local colls, collNames = {}, {}
+    for i, name in ipairs(je and je.collections or {}) do
+      if not inRaw[name] then colls[#colls + 1] = je.objects[i]; collNames[#collNames + 1] = name end
+    end
+    if #colls > 0 then plan.collectionObjects = colls; plan.collections = collNames end
+    if je and #je.published > 0 then plan.published = clip(je.published, 5) end
+  end
+  return plan
+end
+
+-- args: pairs = { { from = JPEG id, to = RAW id } } (max 100), collections (also put the RAW into the JPEG's
+-- albums), ignore_sets, dry_run (only report). Returns pairs = { { from, to, rating, flag, label, title,
+-- caption, keywords, collections, published, before, changed } }.
+function Commands.transfer_pair_metadata(args)
+  local pairsIn = args.pairs
+  if type(pairsIn) ~= 'table' or #pairsIn == 0 or #pairsIn > MAX_PAIRS then
+    error('1-' .. MAX_PAIRS .. ' pairs required', 0)
+  end
+  local withCollections = args.collections == true
+  local cache = withCollections and usageMap(args.ignore_sets, args.refresh == true) or { map = {} }
+  local work = {}
+  for i, pair in ipairs(pairsIn) do
+    if type(pair) ~= 'table' or type(pair.from) ~= 'string' or type(pair.to) ~= 'string' or pair.from == pair.to then
+      error('every pair needs from and to (two different photo ids)', 0)
+    end
+    local jpg, raw = findPhoto(pair.from), findPhoto(pair.to)
+    work[i] = { from = pair.from, to = pair.to, raw = raw, plan = pairPlan(jpg, raw, withCollections, cache) }
+  end
+  local function changed(plan)
+    return plan.rating ~= nil or plan.flag ~= nil or plan.label ~= nil or plan.title ~= nil or plan.caption ~= nil
+      or plan.keywords ~= nil or plan.collections ~= nil
+  end
+  if args.dry_run ~= true then
+    local any = false
+    for _, w in ipairs(work) do any = any or changed(w.plan) end
+    if any then
+      writeAccess('MHPhotos: Bewertung vom JPEG aufs RAW', function()
+        for _, w in ipairs(work) do
+          local plan, raw = w.plan, w.raw
+          if plan.rating then raw:setRawMetadata('rating', plan.rating) end
+          if plan.flag then raw:setRawMetadata('pickStatus', 1) end
+          if plan.label then raw:setRawMetadata('colorNameForLabel', plan.label) end
+          if plan.title then raw:setRawMetadata('title', plan.title) end
+          if plan.caption then raw:setRawMetadata('caption', plan.caption) end
+          for _, kw in ipairs(plan.keywordObjects or {}) do raw:addKeyword(kw) end
+          for _, coll in ipairs(plan.collectionObjects or {}) do coll:addPhotos({ raw }) end
+        end
+      end)
+      usageCache = nil
+    end
+  end
+  local out = {}
+  for i, w in ipairs(work) do
+    local plan = w.plan
+    out[i] = { from = w.from, to = w.to, rating = plan.rating, flag = plan.flag, label = plan.label,
+      title = plan.title, caption = plan.caption, keywords = plan.keywords, collections = plan.collections,
+      published = plan.published, before = plan.before, changed = changed(plan) }
+  end
+  return { pairs = out, dry_run = args.dry_run == true }
+end
+
 -- ---------------------------------------------------------------- self test (read only)
 -- Exercises every read command on a few photos and reports each result, so API mismatches
 -- show up as exact messages instead of guesswork. Never changes anything.

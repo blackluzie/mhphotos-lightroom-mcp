@@ -205,6 +205,57 @@ def keep_score(rec: dict[str, Any], folder_ok: bool) -> int:
     )
 
 
+# What a JPEG can hold that its RAW lacks. The first four can be carried over to the RAW
+# (jpeg_raw_transfer), and so can album membership; edits, virtual copies and publishing cannot.
+PAIR_LABELS = {"rating": "Sterne", "flag": "Markierung", "keywords": "Stichwörter", "label": "Farbmarkierung",
+               "edits": "Bearbeitung", "copies": "virtuelle Kopien", "collections": "Sammlung",
+               "published": "veröffentlicht"}
+TRANSFERABLE = ("rating", "flag", "keywords", "label", "collections")
+RAW_MISSING = "RAW-Datei fehlt"
+
+
+def pair_work(rec: dict[str, Any]) -> dict[str, Any]:
+    """The work in one photo, part by part, to compare a JPEG with its RAW."""
+    return {"rating": int(rec.get("r") or 0), "flag": 1 if rec.get("pick") == 1 else 0,
+            "keywords": int(rec.get("kw") or 0), "label": 1 if rec.get("label") else 0,
+            "edits": 1 if rec.get("edited") else 0, "copies": 1 if rec.get("copies") else 0}
+
+
+def jpeg_extra(jpg: dict[str, Any], raw: dict[str, Any]) -> list[str]:
+    """The parts in which the JPEG holds more than the RAW (keys of PAIR_LABELS)."""
+    return [k for k, v in jpg.items() if v > raw.get(k, 0)]
+
+
+def pair_reason(has: list[str]) -> str:
+    return "JPEG hat mehr als das RAW: " + ", ".join(PAIR_LABELS.get(k, k) for k in has)
+
+
+def set_pair_check(entry: dict[str, Any]) -> None:
+    """check and check_reason of a JPEG+RAW finding from its raw_missing and jpeg_has fields."""
+    has = entry.get("jpeg_has") or []
+    if not has:
+        entry.pop("jpeg_has", None)
+    if entry.get("raw_missing"):
+        entry["check"], entry["check_reason"] = True, RAW_MISSING
+    elif has:
+        entry["check"], entry["check_reason"] = True, pair_reason(has)
+    else:
+        entry.pop("check", None)
+        entry.pop("check_reason", None)
+
+
+def pair_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    pairs = [f for k in ("jpeg_with_raw", "reimported_export") for f in findings.get(k) or []]
+    return {
+        "jpeg_with_raw_to_check": sum(1 for f in findings.get("jpeg_with_raw") or [] if f.get("check")),
+        "reimported_export_to_check": sum(1 for f in findings.get("reimported_export") or [] if f.get("check")),
+        "raw_file_missing": sum(1 for f in pairs if f.get("check_reason") == RAW_MISSING),
+        "jpeg_with_raw_transferable": sum(
+            1 for f in findings.get("jpeg_with_raw") or []
+            if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)),
+    }
+
+
 def duplicate_key(rec: dict[str, Any]) -> tuple | None:
     """Same moment, camera, pixel size and file type. RAW+JPEG pairs differ in type."""
     if rec.get("vc"):
@@ -240,6 +291,31 @@ def fingerprint(path: str) -> str | None:
         return None
 
 
+def raw_file_state(path: str, folders: dict[str, bool] | None = None) -> str:
+    """Whether a RAW file is really there: "ok", "missing" or "unknown".
+
+    "missing" only when its folder can be read and the file is not in it; an offline volume or a folder the
+    service may not read gives "unknown", so a NAS that is switched off does not look like lost files.
+    folders caches the answer per folder.
+    """
+    if not path:
+        return "unknown"
+    try:
+        os.stat(path)
+        return "ok"
+    except PermissionError:
+        return "unknown"
+    except OSError:
+        pass
+    parent = os.path.dirname(path)
+    if folders is None or parent not in folders:
+        readable = os.path.isdir(parent) and os.access(parent, os.R_OK | os.X_OK)
+        if folders is None:
+            return "missing" if readable else "unknown"
+        folders[parent] = readable
+    return "missing" if folders[parent] else "unknown"
+
+
 def _entry(rec: dict[str, Any], **extra: Any) -> dict[str, Any]:
     out = {"id": rec["id"], "file": PurePosixPath(rec.get("path") or "").name,
            "folder": short_folder(rec.get("path") or ""), "captured": rec.get("t") or None,
@@ -273,6 +349,7 @@ class Analysis:
         self.findings: dict[str, list[dict[str, Any]]] = {k: [] for k in KINDS}
         self.file_check_denied = 0
         self.unreadable = 0
+        self.raw_unverified = 0  # JPEG+RAW pairs whose RAW file could not be looked at (volume offline, no access)
         self._dupes: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
         self._moments: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
         self.rows: list[list[Any]] = []  # compact catalog snapshot (SNAPSHOT_FIELDS), see save_snapshot
@@ -312,7 +389,7 @@ class Analysis:
             self._moments[(rec["t"], rec.get("cam") or "", rec.get("serial") or "")].append({
                 "id": rec["id"], "path": rec.get("path") or "", "raw": fmt in RAW_FORMATS,
                 "edge": max(rec.get("w") or 0, rec.get("h") or 0), "work": keep_score(rec, False),
-                "size": rec.get("size")})
+                "parts": pair_work(rec), "size": rec.get("size")})
         if key := duplicate_key(rec):
             self._dupes[key].append({
                 "id": rec["id"], "path": rec.get("path") or "", "size": rec.get("size"), "t": rec.get("t"),
@@ -328,17 +405,23 @@ class Analysis:
 
         A JPEG belongs to a RAW of the same second and camera with the same file name. In the RAW's
         folder at (nearly) full size it is the camera's JPEG; elsewhere or clearly smaller it is an
-        export that came back into the catalog. A JPEG with work in it (stars, keywords, edits)
-        while its RAW has none is marked check=True instead of being offered for removal.
+        export that came back into the catalog. A JPEG is marked check=True (with check_reason) instead of
+        being offered for removal when it holds something its RAW lacks (jpeg_has: more stars, a pick
+        flag, more keywords, a colour label, edits, virtual copies) or when the RAW's file is gone
+        (raw_missing), because then the JPEG is the only copy of the picture.
         """
+        folders: dict[str, bool] = {}
         for (taken, _cam, _serial), items in self._moments.items():
             raws = [i for i in items if i["raw"]]
             if not raws:
                 continue
             for jpg in (i for i in items if not i["raw"]):
-                raw = next((r for r in raws if same_name(jpg["path"], r["path"])), None)
-                if raw is None:
+                named = [r for r in raws if same_name(jpg["path"], r["path"])]
+                if not named:
                     continue
+                # of several copies of the RAW: the one in the JPEG's folder, then the one worked on
+                folder = PurePosixPath(jpg["path"]).parent
+                raw = max(named, key=lambda r: (PurePosixPath(r["path"]).parent == folder, r["work"]))
                 same_folder = PurePosixPath(jpg["path"]).parent == PurePosixPath(raw["path"]).parent
                 full_size = not raw["edge"] or jpg["edge"] >= 0.9 * raw["edge"]
                 kind = "jpeg_with_raw" if same_folder and full_size else "reimported_export"
@@ -346,8 +429,12 @@ class Analysis:
                          "folder": short_folder(jpg["path"]), "captured": taken,
                          "raw": {"id": raw["id"], "file": PurePosixPath(raw["path"]).name,
                                  "folder": short_folder(raw["path"])}}
-                if jpg["work"] > 0 and raw["work"] == 0:
-                    entry["check"] = True
+                state = raw_file_state(raw["path"], folders)
+                self.raw_unverified += state == "unknown"
+                if state == "missing":
+                    entry["raw_missing"] = True
+                entry["jpeg_has"] = jpeg_extra(jpg["parts"], raw["parts"])
+                set_pair_check(entry)
                 self.findings[kind].append(entry)
         self._moments.clear()
 
@@ -401,7 +488,7 @@ class Analysis:
         counts["duplicates_to_remove"] = sum(len(g["remove"]) for g in self.findings["duplicates"])
         counts["near_duplicates_to_remove"] = sum(len(g["remove"]) for g in self.findings["near_duplicates"])
         counts["date_in_name_folder_wrong"] = sum(1 for f in self.findings["date_in_name"] if not f.get("folder_fits"))
-        counts["jpeg_with_raw_to_check"] = sum(1 for f in self.findings["jpeg_with_raw"] if f.get("check"))
+        counts.update(pair_counts(self.findings))
         levels: dict[str, int] = defaultdict(int)
         by_year: dict[str, int] = defaultdict(int)
         for f in self.findings["wrong_folder"]:
@@ -419,7 +506,7 @@ class Analysis:
                 "duplicates": total([r for g in self.findings["duplicates"] for r in g["remove"]]),
                 "near_duplicates": total([r for g in self.findings["near_duplicates"] for r in g["remove"]]),
                 "jpeg_with_raw": total([f for f in self.findings["jpeg_with_raw"] if not f.get("check")]),
-                "reimported_export": total(self.findings["reimported_export"]),
+                "reimported_export": total([f for f in self.findings["reimported_export"] if not f.get("check")]),
                 "non_photo": total(self.findings["non_photo"]),
             },
         }
@@ -428,7 +515,8 @@ class Analysis:
                 "virtual_copies_skipped": self.virtual_copies, "counts": counts,
                 "wrong_folder_by_level": dict(levels), "wrong_folder_by_target_year": dict(sorted(by_year.items())),
                 **({"file_check_denied": self.file_check_denied} if self.file_check_denied else {}),
-                **({"duplicate_files_unreadable": self.unreadable} if self.unreadable else {})}
+                **({"duplicate_files_unreadable": self.unreadable} if self.unreadable else {}),
+                **({"raw_files_unverified": self.raw_unverified} if self.raw_unverified else {})}
 
 
 # ---------------------------------------------------------------- catalog snapshot
@@ -497,8 +585,12 @@ def load_history() -> dict[str, Any]:
 
 def save_result(result: dict[str, Any]) -> None:
     history = load_history()
-    history[str(result.get("year") or "all")] = {"finished_at": result.get("finished_at"),
-                                                 "summary": result.get("summary")}
+    scope = str(result.get("year") or "all")
+    entry: dict[str, Any] = {"finished_at": result.get("finished_at"), "summary": result.get("summary")}
+    before = history.get(scope)
+    if isinstance(before, dict) and before.get("summary"):  # the run before this one, to show progress
+        entry["previous"] = {"finished_at": before.get("finished_at"), "summary": before.get("summary")}
+    history[scope] = entry
     _write_json(history_path(), history)
     _write_json(result_path(), result)
 
@@ -688,16 +780,35 @@ SINGLE = {
 }
 
 
+LEVELS = ("year", "month", "day", "decade", "no_day", "years")
+
+
+def level_matches(finding: dict[str, Any], level: str | None) -> bool:
+    """level "years" = the photo sits in the wrong year or decade (year + decade), whatever its month or day."""
+    if not level:
+        return True
+    if level == "years":
+        return finding.get("level") in ("year", "decade")
+    return finding.get("level") == level
+
+
 def review_groups(result: dict[str, Any], kind: str, year: int | None = None,
                   level: str | None = None) -> tuple[list[dict[str, Any]], str]:
     """Collections to create for one kind: [{set, name, photo_ids}], plus how they are cut.
 
-    level (wrong_folder only): year, month, day, decade or no_day.
+    level (wrong_folder only): year, month, day, decade, no_day, or years (year + decade, one collection per
+    target year).
     """
     findings = result["findings"]
     if kind == "wrong_folder":
         items = [f for f in findings["wrong_folder"]
-                 if (not year or f["expected"][:4] == str(year)) and (not level or f.get("level") == level)]
+                 if (not year or f["expected"][:4] == str(year)) and level_matches(f, level)]
+        if level == "years":  # years first: one collection per target year, to drag onto the year folder
+            by_year: dict[str, list[str]] = defaultdict(list)
+            for f in items:
+                by_year[f["expected"][:4]].append(f["id"])
+            return [{"set": "Jahr falsch", "name": f"→ {y}", "photo_ids": ids}
+                    for y, ids in sorted(by_year.items())], "one collection per target year"
         by_day: dict[str, list[str]] = defaultdict(list)
         for f in items:
             by_day[f["expected"]].append(f["id"])
@@ -730,6 +841,12 @@ def review_groups(result: dict[str, Any], kind: str, year: int | None = None,
         return [{"set": "Duplikate", "name": "JPEG neben RAW – entfernen",
                  "photo_ids": [f["id"] for f in items if not f.get("check")]},
                 {"set": "Duplikate", "name": "JPEG neben RAW – erst prüfen",
+                 "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
+    if kind == "reimported_export":
+        items = findings.get(kind, [])
+        return [{"set": "Sonstiges", "name": SINGLE[kind],
+                 "photo_ids": [f["id"] for f in items if not f.get("check")]},
+                {"set": "Sonstiges", "name": SINGLE[kind] + " – erst prüfen",
                  "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
     if kind in SINGLE:
         return [{"set": "Sonstiges", "name": SINGLE[kind],

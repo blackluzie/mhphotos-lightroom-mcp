@@ -147,8 +147,34 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
    remove duplicates from the *entfernen* collection yourself. Never move files in Finder or on the NAS directly.
 5. Reading the files for fingerprints needs macOS access to network volumes for the service; if
    `duplicate_files_unreadable` shows up in the summary, allow it in System Settings → Privacy & Security.
+   The same goes for `raw_files_unverified`: for that many JPEG+RAW pairs the RAW file could not be looked at
+   (NAS offline or no access). Repeat the check with the NAS mounted before removing JPEGs. A JPEG whose RAW
+   file is gone, or which holds more work than its RAW, lands in *JPEG neben RAW – erst prüfen*
+   (`check_reason`), never in *entfernen*.
+7. JPEGs next to their RAW, in this order (plug-in 0.1.31):
+   - `catalog_audit_results(kind="jpeg_with_raw")`: `jpeg_has` names what the JPEG holds and the RAW lacks
+     (`rating`, `flag`, `keywords`, `label`, `edits`, `copies`, `collections`, `published`).
+   - `jpeg_raw_transfer(confirm=true)` carries stars, pick flag, colour label, keywords, title and caption over
+     to the RAW and puts the RAW into the JPEG's albums; nothing on the RAW is lowered or overwritten. 50 pairs
+     per call by default, repeat until `remaining` is 0. Edits, virtual copies and published photos cannot be
+     carried over and stay in *erst prüfen*.
+   - `catalog_audit_collections(kind="jpeg_with_raw", confirm=true)` first asks Lightroom which of the JPEGs sit
+     in an album without their RAW or are published (`albums_checked`); those go to *erst prüfen* as well.
+   - In Lightroom open *Prüfen › Duplikate › JPEG neben RAW – entfernen*, select all and use *Photo > Remove
+     Photos from Catalog and Disk* there (Cmd+Opt+Shift+Delete); plain Delete only takes them out of the
+     collection. A NAS usually has no trash.
 6. The summary of a finished check has `storage`: GB per capture year on the NAS and `freeable_gb` (duplicates,
    JPEGs next to their RAW, re-imported exports, non-photos), e.g. "removing these frees 380 GB".
+
+8. Where to start: `cleanup_plan()` lists the steps of the last check in order (JPEGs next to RAW, duplicates,
+   exports, non-photos, wrong years, photos without a date) with photo counts, the GB each step frees, the tool
+   to call and what is then done by hand in Lightroom. `progress` compares the open points with the run before;
+   `warnings` name RAW files that could not be looked at.
+9. Years first: `level="years"` means "wrong year or decade", whatever the month or day folder.
+   `catalog_folder_moves(level="years")` lists the folders (whole folders first), and
+   `catalog_audit_collections(kind="wrong_folder", level="years", confirm=true)` makes one collection per target
+   year, *Prüfen › Jahr falsch › → 2019*, to drag onto the year folder. Month and day folders (`later` in the plan)
+   follow when the years are right.
 
 ## 12. Sort a new shoot (after an import)
 1. `photos_by_date(captured_from, captured_to, unreviewed=true, refresh=true)`: everything without stars or flag

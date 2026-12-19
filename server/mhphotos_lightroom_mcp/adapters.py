@@ -263,6 +263,17 @@ class CatalogAdapter(Protocol):
     def create_review_collections(self, root: str, groups: list[dict[str, Any]]) -> dict[str, Any]:
         """{"collections": [{"set", "name", "added"}], "missing"}"""
 
+    def pair_usage(self, photo_ids: list[str], ignore_sets: list[str], refresh: bool = False) -> dict[str, Any]:
+        """Albums and published collections per photo (only photos that are in one):
+        {"usage": {photo id: {"collections": [names], "published": [names]}}, "in_use", "missing"}"""
+
+    def transfer_pair_metadata(self, pairs: list[dict[str, str]], collections: bool, ignore_sets: list[str],
+                               dry_run: bool) -> dict[str, Any]:
+        """Carry stars, pick flag, colour label, title, caption, keywords (and albums) from each pair's "from"
+        photo (JPEG) to its "to" photo (RAW); nothing on the RAW is lowered or overwritten.
+        {"pairs": [{from, to, rating, flag, label, title, caption, keywords, collections, published, before,
+        changed}]}"""
+
     def photos_by_date(
         self, captured_from: str, captured_to: str, offset: int, limit: int, refresh: bool = False
     ) -> dict[str, Any]:
@@ -547,6 +558,54 @@ class MockAdapter:
             made.append({"set": g["set"], "name": g["name"], "added": len(found)})
             self.review_collections.append({"root": root, **g, "photo_ids": found})
         return {"collections": made, "missing": missing}
+
+    def pair_usage(self, photo_ids, ignore_sets, refresh=False):
+        published = getattr(self, "published", {})
+        usage, missing = {}, 0
+        for pid in photo_ids:
+            if pid not in self._photos:
+                missing += 1
+                continue
+            names = [c.name for c in self._collections if pid in c.photo_ids
+                     and c.name.split("/")[0] not in ignore_sets]
+            if names or published.get(pid):
+                usage[pid] = {"collections": names, "published": list(published.get(pid, []))}
+        return {"usage": usage, "in_use": len(usage), "missing": missing}
+
+    def transfer_pair_metadata(self, pairs, collections, ignore_sets, dry_run):
+        out = []
+        for pair in pairs:
+            jpg, raw = self.get_photo(pair["from"]), self.get_photo(pair["to"])
+            item: dict[str, Any] = {"from": jpg.id, "to": raw.id, "before": {}}
+            changes: dict[str, Any] = {}
+            extra = dict(raw.extra)
+            if jpg.rating > raw.rating:
+                item["rating"], item["before"]["rating"], changes["rating"] = jpg.rating, raw.rating, jpg.rating
+            if jpg.flag == "picked" and raw.flag == "none":
+                item["flag"], item["before"]["flag"], changes["flag"] = "picked", "none", "picked"
+            for key, name in (("color_label", "label"), ("title", "title"), ("caption", "caption")):
+                if jpg.extra.get(key) and not raw.extra.get(key):
+                    item[name], extra[key] = jpg.extra[key], jpg.extra[key]
+            new_kw = [k for k in jpg.keywords if k not in raw.keywords]
+            if new_kw:
+                item["keywords"], changes["keywords"] = new_kw, (*raw.keywords, *new_kw)
+            use = self.pair_usage([jpg.id], ignore_sets)["usage"].get(jpg.id, {})
+            if collections:
+                names = [n for n in use.get("collections", [])
+                         if raw.id not in next(c for c in self._collections if c.name == n).photo_ids]
+                if names:
+                    item["collections"] = names
+                if use.get("published"):
+                    item["published"] = use["published"]
+            item["changed"] = any(k in item for k in ("rating", "flag", "label", "title", "caption", "keywords",
+                                                      "collections"))
+            if not dry_run and item["changed"]:
+                self._photos[raw.id] = dataclasses.replace(raw, extra=extra, **changes)
+                for i, c in enumerate(self._collections):
+                    if c.name in item.get("collections", []):
+                        self._collections[i] = dataclasses.replace(c, photo_ids=(*c.photo_ids, raw.id))
+            out.append(item)
+        return {"pairs": out, "dry_run": dry_run}
 
     def _keyword_list(self) -> list[dict[str, Any]]:
         if not hasattr(self, "_keywords"):

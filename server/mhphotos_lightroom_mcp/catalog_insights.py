@@ -16,7 +16,7 @@ from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
-from .catalog_audit import folder_dates
+from .catalog_audit import PAIR_LABELS, TRANSFERABLE, folder_dates, level_matches
 
 GB = 1024 ** 3
 OVERVIEW_KINDS = ("wrong_folder", "no_date", "date_in_name", "video_no_date", "implausible_date", "unrecognised_folder",
@@ -82,7 +82,7 @@ def folder_moves(result: dict[str, Any], photos: list[dict[str, Any]] | None, ye
     for f in (result.get("findings") or {}).get("wrong_folder") or []:
         if year and str(f.get("expected") or "")[:4] != str(year):
             continue
-        if level and f.get("level") != level:
+        if not level_matches(f, level):
             continue
         src = full.get(f["id"]) or f.get("folder") or "?"
         groups[src][f.get("expected_path") or f.get("expected")] += 1
@@ -101,6 +101,135 @@ def folder_moves(result: dict[str, Any], photos: list[dict[str, Any]] | None, ye
         out.append(item)
     out.sort(key=lambda i: (-i["photos_to_move"], i["folder"]))
     return out
+
+
+# ---------------------------------------------------------------- clean-up plan
+PROGRESS_KEYS = ("jpeg_with_raw", "duplicates_to_remove", "near_duplicates_to_remove", "reimported_export",
+                 "non_photo", "wrong_year", "no_date", "date_in_name")
+
+
+def _plan_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    wrong = findings.get("wrong_folder") or []
+    return {
+        "jpeg_with_raw": len(findings.get("jpeg_with_raw") or []),
+        "duplicates_to_remove": sum(len(g.get("remove") or []) for g in findings.get("duplicates") or []),
+        "near_duplicates_to_remove": sum(len(g.get("remove") or []) for g in findings.get("near_duplicates") or []),
+        "reimported_export": len(findings.get("reimported_export") or []),
+        "non_photo": len(findings.get("non_photo") or []),
+        "wrong_year": sum(1 for f in wrong if level_matches(f, "years")),
+        "no_date": len(findings.get("no_date") or []),
+        "date_in_name": len(findings.get("date_in_name") or []),
+    }
+
+
+def _previous_counts(summary: dict[str, Any]) -> dict[str, int]:
+    counts = summary.get("counts") or {}
+    levels = summary.get("wrong_folder_by_level") or {}
+    out = {k: int(counts.get(k) or 0) for k in PROGRESS_KEYS if k != "wrong_year"}
+    out["wrong_year"] = int(levels.get("year") or 0) + int(levels.get("decade") or 0)
+    return out
+
+
+def cleanup_plan(result: dict[str, Any], photos: list[dict[str, Any]] | None,
+                 previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What to do next after a catalog check, in order, with counts and the space it frees.
+
+    Order: first make the JPEGs next to a RAW safe to remove, then the copies, then the wrong years, then
+    the photos without a capture date. Month and day folders come last (later).
+    """
+    findings = result.get("findings") or {}
+    summary = result.get("summary") or {}
+
+    def size(items: list[dict[str, Any]]) -> float:
+        return _gb(sum(int(i.get("bytes") or 0) for i in items))
+
+    steps: list[dict[str, Any]] = []
+
+    def step(key: str, title: str, photos_n: int, tool: str, then: str, gb: float | None = None, **more: Any) -> None:
+        if photos_n:
+            steps.append({"step": len(steps) + 1, "key": key, "title": title, "photos": photos_n,
+                          **({"frees_gb": gb} if gb is not None else {}), "tool": tool, "then": then, **more})
+
+    pairs = findings.get("jpeg_with_raw") or []
+    safe = [f for f in pairs if not f.get("check")]
+    to_check = [f for f in pairs if f.get("check")]
+    movable = [f for f in pairs if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)]
+    step("pairs_transfer", "Sterne, Stichwörter und Alben vom JPEG aufs RAW übertragen", len(movable),
+         "jpeg_raw_transfer(confirm=true)", "wiederholen, bis remaining 0 ist")
+    step("pairs_remove", "JPEGs neben ihrem RAW entfernen", len(safe),
+         "catalog_audit_collections(kind='jpeg_with_raw', confirm=true)",
+         "in Lightroom die Sammlung 'JPEG neben RAW – entfernen' öffnen, alles markieren, vom Datenträger löschen",
+         size(safe))
+    movable_ids = {f["id"] for f in movable}
+    rest = [f for f in to_check if f["id"] not in movable_ids]
+    reasons: Counter[str] = Counter(
+        k for f in rest for k in (["raw_missing"] if f.get("raw_missing") else f.get("jpeg_has") or ["?"]))
+    step("pairs_check", "JPEGs neben RAW, die einen Blick brauchen", len(rest),
+         "catalog_audit_results(kind='jpeg_with_raw')", "von Hand entscheiden (Sammlung '… – erst prüfen')",
+         because={{"raw_missing": "RAW-Datei fehlt", "?": "ohne Angabe"}.get(k) or PAIR_LABELS.get(k, k): n
+                  for k, n in reasons.most_common()} or None)
+    dup = [r for g in findings.get("duplicates") or [] for r in g.get("remove") or []]
+    step("duplicates", "Bestätigte Duplikate entfernen", len(dup),
+         "duplicate_folders(), dann catalog_audit_collections(kind='duplicates', confirm=true)",
+         "ganze doppelt importierte Ordner zuerst, dann die Sammlung 'Duplikate › entfernen' löschen", size(dup))
+    near = [r for g in findings.get("near_duplicates") or [] for r in g.get("remove") or []]
+    step("near_duplicates", "Nahezu gleiche Kopien entfernen", len(near),
+         "catalog_audit_collections(kind='near_duplicates', confirm=true)", "Stichprobe ansehen, dann löschen",
+         size(near))
+    exports = [f for f in findings.get("reimported_export") or [] if not f.get("check")]
+    step("reimported_export", "Wieder importierte Exporte entfernen", len(exports),
+         "catalog_audit_collections(kind='reimported_export', confirm=true)", "Stichprobe ansehen, dann löschen",
+         size(exports))
+    junk = findings.get("non_photo") or []
+    step("non_photo", "Screenshots, Messenger-Bilder und Downloads aussortieren", len(junk),
+         "catalog_audit_collections(kind='non_photo', confirm=true)", "durchsehen, Unnötiges löschen", size(junk))
+    wrong = findings.get("wrong_folder") or []
+    wrong_year = [f for f in wrong if level_matches(f, "years")]
+    moves = folder_moves(result, photos, None, "years") if wrong_year else []
+    whole = [m for m in moves if m.get("whole_folder")]
+    by_year: Counter[str] = Counter(str(f.get("expected") or "")[:4] for f in wrong_year)
+    step("wrong_year", "Fotos ins richtige Jahr bringen", len(wrong_year),
+         "catalog_folder_moves(level='years'), dann catalog_audit_collections(kind='wrong_folder', level='years', "
+         "confirm=true)",
+         "ganze Ordner im Ordner-Panel ziehen; den Rest aus 'Prüfen › Jahr falsch › → JJJJ' auf den Jahresordner",
+         whole_folders=len(whole) or None, photos_in_whole_folders=sum(m["photos_to_move"] for m in whole) or None,
+         by_target_year=dict(sorted(by_year.items())))
+    named = findings.get("date_in_name") or []
+    step("date_in_name", "Aufnahmedatum aus dem Dateinamen nachtragen", len(named),
+         "write_name_dates_to_files(limit=15, confirm=true)",
+         "in Lightroom 'Metadaten aus Datei lesen', danach die Prüfung wiederholen")
+    undated = (findings.get("no_date") or []) + (findings.get("video_no_date") or [])
+    step("no_date", "Fotos und Videos ohne Aufnahmedatum", len(undated),
+         "catalog_audit_collections(kind='no_date', confirm=true)",
+         "in Lightroom 'Metadaten > Aufnahmezeit bearbeiten'; sie lassen sich sonst keinem Jahr zuordnen",
+         videos=len(findings.get("video_no_date") or []) or None)
+    for s_ in steps:
+        for k in [k for k, v in s_.items() if v is None]:
+            del s_[k]
+    later = Counter(f.get("level") for f in wrong if not level_matches(f, "years"))
+    warnings = []
+    if result.get("year"):
+        warnings.append(f"Die letzte Prüfung lief nur für {result['year']}; für den ganzen Katalog "
+                        "catalog_audit_start ohne year.")
+    if summary.get("raw_files_unverified"):
+        warnings.append(f"{summary['raw_files_unverified']} RAW-Dateien konnten nicht angesehen werden (NAS nicht "
+                        "eingehängt oder kein Zugriff): vor dem Löschen von JPEGs die Prüfung wiederholen.")
+    if summary.get("duplicate_files_unreadable"):
+        warnings.append(f"{summary['duplicate_files_unreadable']} Duplikat-Kandidaten waren nicht lesbar.")
+    if pairs and not any("jpeg_has" in f or "raw_missing" in f for f in pairs) and to_check:
+        warnings.append("Das Ergebnis stammt von einer älteren Version: catalog_audit_start neu laufen lassen.")
+    out: dict[str, Any] = {
+        "checked_at": result.get("finished_at"), "scope": result.get("year") or "whole catalog", "steps": steps,
+        "frees_gb": round(sum(s_.get("frees_gb") or 0 for s_ in steps), 2),
+        "later": {"what": "Monats- und Tagesordner (erst wenn die Jahre stimmen)", **dict(later)} if later else None,
+        "warnings": warnings,
+    }
+    if previous and previous.get("summary"):
+        now, then = _plan_counts(findings), _previous_counts(previous["summary"])
+        out["progress"] = {"since": previous.get("finished_at"),
+                           "open_points": {k: {"before": then[k], "now": now[k]} for k in PROGRESS_KEYS
+                                           if then[k] or now[k]}}
+    return {k: v for k, v in out.items() if v is not None}
 
 
 # ---------------------------------------------------------------- 3: archive candidates
