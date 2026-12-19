@@ -166,6 +166,28 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
    - In Lightroom open *Prüfen › Duplikate › JPEG neben RAW – entfernen*, select all and use *Photo > Remove
      Photos from Catalog and Disk* there (Cmd+Opt+Shift+Delete); plain Delete only takes them out of the
      collection. A NAS usually has no trash.
+   - Pairs are found in three ways. Strict: same second, camera, serial number and file name. `match="name"`: a
+     RAW of the same name in the same folder whose time is at most two seconds off or whose camera is written
+     differently. `match="moment"`: the only RAW and the only JPEG of one second and camera in a folder, under
+     different names. A "moment" pair, a pair whose times are whole hours apart or missing, and a file with a RAW
+     extension that Lightroom reports as JPEG carry `uncertain` and always land in *erst prüfen*.
+     `catalog_audit_overview` → `pairs` shows how many JPEGs were paired and why the others were not.
+8. iPhone (same check): `heic_with_jpeg` = the JPEG copy next to its HEIC (handled like JPEG next to RAW:
+   `jpeg_raw_transfer(kind="heic_with_jpeg")`, then `catalog_audit_collections(kind="heic_with_jpeg")`);
+   `iphone_edited` = `IMG_E1234` next to its original `IMG_1234` (two collections to compare, nothing is
+   proposed for removal); `live_photo_video` = the short clip next to a Live Photo (one collection; keeping them
+   is a matter of taste, the summary shows `live_photo_videos_gb`).
+9. Files without a capture date: `no_date_overview()` splits them into videos and photos with GB and says where
+   a date could come from: the file name, the date folder they sit in, or nothing (`no_hint`).
+10. Long runs. A run over the whole catalog writes each page to `audit/partial`; when the service restarts or
+    Lightroom closes, `catalog_audit_status` shows `resumable` and the next `catalog_audit_start()` goes on behind
+    the last photo read (`restart=true` starts over; three days at most; plug-in 0.1.33). After one full run
+    `catalog_audit_start(quick=true)` asks Lightroom only for the photo list and paths, reads new photos and the
+    photos of pair findings in full and takes the rest from the last full run: enough to see what a clean-up
+    round changed (removed, moved, carried over). It does not see stars, keywords or edits changed on other
+    photos, so run a full check from time to time. Fingerprints of duplicate candidates are kept between runs.
+11. `cleanup_plan()` → `log` is the clean-up log (`audit/cleanup-log.json`): every check with its open points,
+    every set of review collections and every transfer, plus what went down since the first check.
 6. The summary of a finished check has `storage`: GB per capture year on the NAS and `freeable_gb` (duplicates,
    JPEGs next to their RAW, re-imported exports, non-photos), e.g. "removing these frees 380 GB".
 

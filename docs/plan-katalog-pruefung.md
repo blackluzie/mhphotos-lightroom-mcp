@@ -203,6 +203,25 @@ Ziel: Bei RAW+JPEG-Paaren bleibt nur das RAW. Ein JPEG kommt erst in „JPEG neb
 - Am echten Katalog noch zu prüfen: Dauer der ersten Alben-Abfrage, ob `getPublishServices` die Dienste liefert, und ob
   `lastEditTime` bei unbearbeiteten Fotos leer ist (sonst gilt jedes Foto als bearbeitet und „Bearbeitung“ sagt nichts aus).
 
+## Mehr Paare, iPhone, ohne Datum, Fortsetzen, Schnelllauf (Stand 2026-12-19, Plugin 0.1.33)
+
+Anlass: Der Lauf vom 12.11. fand nur 193 JPEG+RAW-Paare bei rund 268.000 Fotos.
+
+- Paare zusätzlich über den Namen: RAW gleichen Namens im selben Ordner, Zeit höchstens 2 s daneben oder Kamera anders
+  geschrieben. Unsicher und damit immer „erst prüfen“: ganze Stunden Abstand, fehlende Zeit, anderer Dateiname bei nur
+  einem RAW und einem JPEG in der Sekunde (kann ein zusammengesetztes HDR-/Panorama-DNG sein), RAW-Endung mit JPEG-Format.
+- `catalog_audit_overview` → `pairs` zeigt, wie viele JPEGs ein RAW ihres Namens im Ordner haben und woran Paare scheitern.
+- iPhone: `heic_with_jpeg` (JPEG-Kopie neben HEIC, Übertragung wie beim RAW), `iphone_edited` (nur zum Vergleichen),
+  `live_photo_video` (Clips bis 20 MB neben einem Foto gleichen Namens).
+- `no_date_overview`: Videos und Fotos ohne Aufnahmedatum mit GB, und woher ein Datum kommen könnte.
+- Aufräum-Protokoll `audit/cleanup-log.json`, sichtbar über `cleanup_plan` → `log`.
+- Fortsetzen: Seiten liegen in `audit/partial`, das Plugin liefert die Fotos in der Reihenfolge von Lightrooms Fotonummer
+  und kann hinter einer Nummer weitermachen. Ein neuer Start setzt fort (höchstens drei Tage alt), `restart=true` beginnt neu.
+- Schnelllauf `quick=true`: nur Fotoliste und Pfade aus Lightroom, neue Fotos und die Fotos der Paar-Funde voll, der Rest
+  aus `audit/records` vom letzten vollen Lauf. Sieht keine geänderten Sterne oder Stichwörter an anderen Fotos.
+- Am echten Katalog noch zu prüfen: Dauer von „reading photo list“ (268.000 Pfade), ob das Sortieren der Fotoliste die
+  erste Seite merklich bremst, und ob die Zahl der Paare jetzt plausibel ist.
+
 ## Fahrplan und Jahre zuerst (Stand 2026-12-19, nur Server)
 
 - `cleanup_plan` zeigt aus der letzten Prüfung die Schritte in Reihenfolge mit Anzahl, frei werdendem Speicher, Werkzeug und

@@ -1,5 +1,7 @@
 """Catalog audit: wrong date folders, duplicates, review collections."""
 
+import dataclasses
+
 import anyio
 import pytest
 from mhphotos_lightroom_mcp import catalog_audit as ca
@@ -534,3 +536,248 @@ def test_http_service_offers_the_transfer_only_with_writes():
     assert "jpeg_raw_transfer" in http_service.WRITE_TOOLS
     assert "jpeg_raw_transfer" not in http_service.ADDITIVE_TOOLS
 
+
+
+# ---------------------------------------------------------------- pairs the strict rule misses, iPhone
+def _pairs(an):
+    an.finish_pairs()
+    return {f["id"]: f for k in ca.PAIR_KINDS for f in an.findings[k]}
+
+
+def test_pairs_by_name_when_the_second_or_the_camera_differs():
+    day = f"{ROOT}/2021/2021-07/2021-07-14"
+    an = ca.Analysis()
+    an.add(rec("r1", f"{day}/A.ARW", fmt="RAW", cam="ILCE-7M3"))
+    an.add(rec("j1", f"{day}/A.JPG", "2021-07-14T10:00:01", fmt="JPG", cam="ILCE-7M3"))  # one second later
+    an.add(rec("r2", f"{day}/B.ARW", fmt="RAW", cam="ILCE-7M3", serial="123"))
+    an.add(rec("j2", f"{day}/B.JPG", fmt="JPG", cam="Sony ILCE-7M3"))  # camera written differently, no serial
+    an.add(rec("r3", f"{day}/C.ARW", "2021-07-14T12:00:00", fmt="RAW"))
+    an.add(rec("j3", f"{day}/C.JPG", "2021-07-14T10:00:00", fmt="JPG"))  # two hours off: time zone
+    an.add(rec("r4", f"{day}/D.ARW", "2021-07-14T12:00:00", fmt="RAW"))
+    an.add(rec("j4", f"{day}/D.JPG", "2021-07-10T09:13:00", fmt="JPG"))  # another day: the counter rolled over
+    an.add(rec("r5", f"{day}/E.ARW", fmt="RAW", t=None))
+    an.add(rec("j5", f"{day}/E-2.jpg", fmt="JPG", t=None))  # no time at all, copy suffix
+    found = _pairs(an)
+    assert set(found) == {"j1", "j2", "j3", "j5"}
+    assert found["j1"]["match"] == "name" and "check" not in found["j1"]
+    assert found["j2"]["raw"]["id"] == "r2" and "check" not in found["j2"]
+    assert found["j3"]["check"] and "2 h" in found["j3"]["check_reason"]
+    assert found["j5"]["check"] and "Aufnahmezeit fehlt" in found["j5"]["uncertain"]
+    assert not ca.transferable({**found["j3"], "jpeg_has": ["rating"]})
+    counts = an.summary()["counts"]
+    assert counts["jpeg_with_raw"] == 4 and counts["jpeg_with_raw_to_check"] == 2
+
+
+def test_pair_of_one_moment_under_two_names_needs_a_look():
+    day = f"{ROOT}/2010/2010-04/2010-04-05"
+    an = ca.Analysis()
+    an.add(rec("r", f"{day}/DSC08117.srf", "2010-04-05T14:50:20", fmt="RAW", cam="DSC-F828"))
+    an.add(rec("j", f"{day}/2010-04-05_14-50-20_000.jpg", "2010-04-05T14:50:20", fmt="JPG", cam="DSC-F828"))
+    # a burst: two RAWs and two JPEGs in one second are not guessed at
+    for n in (1, 2):
+        an.add(rec(f"br{n}", f"{day}/X{n}.srf", "2010-04-05T15:00:00", fmt="RAW", cam="DSC-F828"))
+        an.add(rec(f"bj{n}", f"{day}/Y{n}.jpg", "2010-04-05T15:00:00", fmt="JPG", cam="DSC-F828"))
+    found = _pairs(an)
+    assert set(found) == {"j"}
+    assert found["j"]["match"] == "moment" and found["j"]["check"] and "Dateiname" in found["j"]["check_reason"]
+
+
+def test_a_raw_file_lightroom_calls_a_jpeg_is_never_offered_for_removal():
+    day = f"{ROOT}/2010/2010-04/2010-04-05"
+    an = ca.Analysis()
+    an.add(rec("r", f"{day}/DSC08124.srf", "2010-04-05T14:50:20", fmt="RAW"))
+    an.add(rec("d", f"{day}/DSC08124.dng", "2010-04-05T14:50:20", fmt="JPG"))
+    found = _pairs(an)
+    assert found["d"]["check"] and "Dateiendung" in found["d"]["check_reason"]
+
+
+def test_iphone_jpeg_next_to_heic_edited_version_and_live_photo_clip():
+    day = "/Volumes/NAS/Fotos/2020-2029/2023/2023-08/2023-08-01"
+    an = ca.Analysis()
+    an.add(rec("h", f"{day}/IMG_1234.HEIC", "2023-08-01T12:00:00", fmt="HEIC", cam="iPhone 14", size=2_000_000))
+    an.add(rec("j", f"{day}/IMG_1234.JPG", "2023-08-01T12:00:00", fmt="JPG", cam="iPhone 14", size=3_000_000))
+    an.add(rec("e", f"{day}/IMG_E1234.JPG", "2023-08-01T12:00:00", fmt="JPG", cam="iPhone 14", size=2_500_000))
+    an.add(rec("v", f"{day}/IMG_1234.MOV", None, fmt="VIDEO", cam=None, size=4_000_000))
+    an.add(rec("h2", f"{day}/IMG_2000.HEIC", "2023-08-01T13:00:00", fmt="HEIC", cam="iPhone 14"))
+    an.add(rec("j2", f"{day}/IMG_2000.JPG", "2023-08-01T13:00:00", fmt="JPG", cam="iPhone 14", r=4))  # has stars
+    an.add(rec("film", f"{day}/IMG_3000.MOV", None, fmt="VIDEO", cam=None, size=4_000_000))  # no photo of that name
+    an.add(rec("h4", f"{day}/IMG_4000.HEIC", "2023-08-01T14:00:00", fmt="HEIC", cam="iPhone 14"))
+    an.add(rec("long", f"{day}/IMG_4000.MOV", None, fmt="VIDEO", cam=None, size=300_000_000))  # a real video
+    an.finish_pairs()
+    pairs = {f["id"]: f for f in an.findings["heic_with_jpeg"]}
+    assert set(pairs) == {"j", "j2"} and pairs["j"]["raw"]["file"] == "IMG_1234.HEIC"
+    assert "check" not in pairs["j"] and pairs["j2"]["jpeg_has"] == ["rating"]
+    [edited] = an.findings["iphone_edited"]
+    assert edited["id"] == "e" and edited["original"]["id"] in ("h", "j")
+    [clip] = an.findings["live_photo_video"]
+    assert clip["id"] == "v" and clip["photo"]["file"].startswith("IMG_1234")
+    summary = an.summary()
+    assert summary["counts"]["heic_with_jpeg_to_check"] == 1 and summary["counts"]["heic_with_jpeg_transferable"] == 1
+    assert summary["storage"]["freeable_gb"]["heic_with_jpeg"] == round(3_000_000 / 1024 ** 3, 2)
+    assert "live_photo_videos_gb" in summary["storage"]
+    result = {"findings": an.findings}
+    assert [(g["name"], g["photo_ids"]) for g in ca.review_groups(result, "heic_with_jpeg")[0]] == [
+        ("JPEG neben HEIC – entfernen", ["j"]), ("JPEG neben HEIC – erst prüfen", ["j2"])]
+    assert [g["photo_ids"] for g in ca.review_groups(result, "iphone_edited")[0]] == [["e"], [edited["original"]["id"]]]
+    assert ca.review_groups(result, "live_photo_video")[0][0]["photo_ids"] == ["v"]
+
+
+async def test_cleanup_log_records_checks_collections_and_transfers(monkeypatch):
+    await _pairs_on_mock(monkeypatch)
+    await server.jpeg_raw_transfer(confirm=True)
+    await server.catalog_audit_collections("jpeg_with_raw", confirm=True)
+    await server.catalog_audit_start()
+    await _finish()
+    log = ca.load_log()
+    assert [e["what"] for e in log] == ["check", "transfer", "collections", "check"]
+    assert log[0]["scope"] == "all" and log[0]["open"]["jpeg_with_raw"] == 2
+    assert log[1]["pairs"] == 2 and log[2]["kind"] == "jpeg_with_raw" and log[2]["photos"] >= 1
+    plan = await server.cleanup_plan()
+    assert plan["log"]["events"][0]["what"] == "check" and len(plan["log"]["events"]) == 4
+    ca.log_event("check", scope="all", open={**log[0]["open"], "jpeg_with_raw": 0})
+    since = ca.log_progress()["since_first_check"]["open_points"]
+    assert since["jpeg_with_raw"] == {"first": 2, "now": 0}
+
+
+# ---------------------------------------------------------------- resume, quick check, kept fingerprints
+async def test_a_stopped_run_goes_on_behind_the_last_photo_read(monkeypatch):
+    monkeypatch.setattr(ca, "PAGE", 2)
+    monkeypatch.setattr(ca, "RETRY_SECONDS", 0)
+    a = server._adapter
+    first_pages, real_after = [], a.audit_page_after
+    real_page = a.audit_page
+
+    def page(offset, limit, refresh=False, year=None):
+        first_pages.append(offset)
+        return real_page(offset, limit, refresh, year)
+
+    def dead(*_args):
+        raise RuntimeError("Lightroom closed")
+
+    monkeypatch.setattr(a, "audit_page", page)
+    monkeypatch.setattr(a, "audit_page_after", dead)
+    await server.catalog_audit_start(check_files=True)
+    st = await _finish()
+    assert st["status"] == "failed" and st["resumable"]["read"] == 2 and st["resumable"]["total"] == 5
+    assert st["resumable"]["check_files"] is True
+
+    seen = []
+
+    def after(cursor, limit, refresh=False):
+        seen.append((cursor, refresh))
+        return real_after(cursor, limit, refresh)
+
+    monkeypatch.setattr(a, "audit_page_after", after)
+    again = await server.catalog_audit_start()
+    assert again["resumed_from"] == 2 and again["check_files"] is True, "goes on as the stopped run was started"
+    st = await _finish()
+    assert st["status"] == "done" and "resumable" not in st
+    assert first_pages == [0], "the first page is not asked for again"
+    assert seen[0] == (2, True) and [c for c, _ in seen] == [2, 4]
+    assert st["last_result"]["summary"]["photos_considered"] == 5
+    meta = ca.record_store().meta()
+    assert meta["count"] == 5 and meta["lids"] is True and ca.partial_store().meta() is None
+    assert {r["id"] for r in ca.record_store().read()} == {"p1", "p2", "p3", "p4", "p5"}
+    assert all(r["_fs"] == "missing" for r in ca.record_store().read()), "the file check is kept with the record"
+
+
+async def test_restart_starts_from_the_first_photo(monkeypatch):
+    monkeypatch.setattr(ca, "PAGE", 2)
+    a = server._adapter
+    await server.catalog_audit_start()
+    await _finish()
+    ca.partial_store().append([{"id": "old", "lid": 1}], cursor=1, read=1, total=5, check_files=False)
+    assert (await server.catalog_audit_status())["resumable"]["read"] == 1
+    calls, real = [], a.audit_page
+
+    def page(offset, limit, refresh=False, year=None):
+        calls.append(offset)
+        return real(offset, limit, refresh, year)
+
+    monkeypatch.setattr(a, "audit_page", page)
+    started = await server.catalog_audit_start(restart=True)
+    assert "resumed_from" not in started
+    st = await _finish()
+    assert calls == [0] and st["last_result"]["summary"]["photos_considered"] == 5
+
+
+def test_record_store_drops_a_write_that_was_cut_short(tmp_path):
+    store = ca.RecordStore(tmp_path / "partial")
+    store.append([{"id": "a"}, {"id": "b"}], cursor=2)
+    with open(store.data, "ab") as fh:
+        fh.write(b"\x1f\x8b\x08 half a page")
+    assert [r["id"] for r in store.read()] == ["a", "b"], "reading stops at the damage"
+    store.trim()
+    store.append([{"id": "c"}], cursor=3)
+    assert [r["id"] for r in store.read()] == ["a", "b", "c"] and store.meta()["cursor"] == 3
+
+
+async def test_quick_check_reads_only_what_changed(monkeypatch):
+    from mhphotos_lightroom_mcp.adapters import Photo
+    assert (await server.catalog_audit_start(quick=True))["code"] == "no_full_run"
+    assert "whole catalog" in (await server.catalog_audit_start(quick=True, year=2026))["error"]
+    a = await _pairs_on_mock(monkeypatch)  # a full run: 7 photos, j1 and j2 are JPEGs next to the RAWs p1 and p2
+    full = (await server.catalog_audit_status())["last_result"]
+    assert full["summary"]["counts"]["wrong_folder"] == 1 and "quick" not in full
+
+    del a._photos["j1"]  # removed in Lightroom
+    a._photos["n1"] = Photo("n1", "IMG_0009.jpg", 0, "none", (), "2026-05-03T09:00:00", "Canon EOS R5")  # imported
+    a.moved["p3"] = "/Volumes/NAS/Fotos/2020-2029/2026/2026-05/2026-05-02/IMG_0003.dng"  # dragged to its day
+    a._photos["j2"] = dataclasses.replace(a._photos["j2"], rating=0)  # stars carried over, JPEG now plain
+    pages, lids = [], []
+    real_lids = a.audit_page_lids
+    monkeypatch.setattr(a, "audit_page", lambda *args: pages.append(args))
+    monkeypatch.setattr(a, "audit_page_lids", lambda wanted: lids.append(list(wanted)) or real_lids(wanted))
+    started = await server.catalog_audit_start(quick=True)
+    assert started["started"] is True and started["quick"] is True
+    st = await _finish()
+    assert st["status"] == "done" and pages == [], "no page of the whole catalog is read"
+    last = st["last_result"]
+    assert last["quick"] is True and last["based_on"] == full["finished_at"]
+    assert last["changes"] == {"new": 1, "removed": 1, "read_again": 3, "moved": 1}
+    assert len(lids) == 1 and len(lids[0]) == 4, "the new photo and the photos of the pair findings"
+    counts = last["summary"]["counts"]
+    assert last["summary"]["photos_considered"] == 7 and counts["wrong_folder"] == 0
+    assert counts["jpeg_with_raw"] == 1 and counts["jpeg_with_raw_to_check"] == 0
+    assert {p["id"] for p in ca.load_snapshot()["photos"]} == {"p1", "p2", "p3", "p4", "p5", "j2", "n1"}
+    assert ca.load_log()[-1]["quick"] is True
+    # the records of the quick run are the base of the next one
+    meta = ca.record_store().meta()
+    assert meta["count"] == 7 and meta["full_run"] == full["finished_at"]
+    await server.catalog_audit_start(quick=True)
+    again = (await _finish())["last_result"]
+    assert again["changes"] == {"new": 0, "removed": 0, "read_again": 2, "moved": 0}
+    assert again["based_on"] == full["finished_at"]
+
+
+def test_fingerprints_are_kept_between_runs(tmp_path, monkeypatch):
+    for name in ("a.dng", "b.dng"):
+        (tmp_path / name).write_bytes(b"same bytes")
+
+    def run():
+        an = ca.Analysis()
+        an.add(rec("a", f"{tmp_path}/a.dng", size=10))
+        an.add(rec("b", f"{tmp_path}/b.dng", size=10))
+        an.finish_duplicates()
+        return an.findings["duplicates"]
+
+    assert len(run()) == 1 and len(ca.load_fingerprints()) == 2
+    monkeypatch.setattr(ca, "fingerprint", lambda _path: pytest.fail("the file was read again"))
+    assert len(run()) == 1
+    (tmp_path / "b.dng").write_bytes(b"other bytes")  # same size, new change time: must be read again
+    with pytest.raises(pytest.fail.Exception):
+        run()
+
+
+def test_video_copy_in_a_date_folder_is_kept_over_the_one_without_date(tmp_path):
+    loose, sorted_ = tmp_path / "ohne Datum" / "IMG_1.mov", tmp_path / "2010-2019" / "2016" / "2016-12" / "IMG_1.mov"
+    for p in (loose, sorted_):
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"clip" * 1000)
+    an = ca.Analysis(today="2026-11-03")
+    an.add(rec("loose", str(loose), t=None, size=4000, fmt="VIDEO"))
+    an.add(rec("sorted", str(sorted_), t=None, size=4000, fmt="VIDEO"))
+    an.finish_duplicates()
+    [group] = an.findings["duplicates"]
+    assert group["keep"]["id"] == "sorted"
+    assert [r["id"] for r in group["remove"]] == ["loose"]

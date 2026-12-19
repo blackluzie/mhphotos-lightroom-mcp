@@ -502,6 +502,16 @@ class BridgeAdapter:
             args["year"] = year
         return self._call("audit_page", args, timeout=600.0)
 
+    def audit_page_after(self, after, limit, refresh=False):
+        return self._call("audit_page", {"after": after, "limit": limit, "refresh": refresh}, timeout=600.0)
+
+    def audit_page_lids(self, lids):
+        return self._call("audit_page", {"lids": lids}, timeout=600.0)
+
+    def audit_index(self, start, limit=20000):
+        # numbers and paths of all photos; the first step reads and sorts the photo list of the whole catalog
+        return self._call("audit_index", {"start": start, "limit": limit}, timeout=600.0)
+
     def audit_scan(self, year, start):
         # one step of the year scan; the first step reads the photo list of the whole catalog
         return self._call("audit_scan", {"year": year, "start": start}, timeout=600.0)

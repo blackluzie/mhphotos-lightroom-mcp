@@ -15,11 +15,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
+import zlib
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import date
+from collections.abc import Callable, Iterator
+from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -32,10 +34,17 @@ MIN_YEAR = 1990
 RETRY_SECONDS = 5.0
 KINDS = ("wrong_folder", "no_date", "implausible_date", "unrecognised_folder", "missing_file",
          "duplicates", "possible_duplicates", "non_photo", "jpeg_with_raw", "reimported_export",
-         "video_no_date", "date_in_name", "near_duplicates")
+         "video_no_date", "date_in_name", "near_duplicates", "heic_with_jpeg", "iphone_edited",
+         "live_photo_video")
 NEAR_DUPLICATE_SIZE = 0.01  # copies whose file sizes differ by at most 1 % (other metadata, same image)
 RAW_FORMATS = {"RAW", "DNG"}
 JPEG_FORMATS = {"JPG", "JPEG", "HEIC", "HEIF"}
+HEIC_FORMATS = {"HEIC", "HEIF"}
+RAW_EXTENSIONS = {".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2",
+                  ".pef", ".raw", ".3fr", ".iiq", ".x3f"}
+PAIR_TIME_SLACK = 2  # seconds a JPEG may be off its RAW of the same name in the same folder
+LIVE_PHOTO_MAX_BYTES = 20 * 1024 * 1024  # the clip of a Live Photo is a few MB; longer videos are real videos
+_IPHONE_EDIT = re.compile(r"^img_e(\d{3,})$")
 # Portrait and landscape sizes of common phone, tablet and computer screens.
 SCREEN_SIZES = {frozenset(s) for s in (
     (750, 1334), (828, 1792), (1125, 2436), (1170, 2532), (1179, 2556), (1242, 2688), (1284, 2778),
@@ -222,6 +231,46 @@ def pair_work(rec: dict[str, Any]) -> dict[str, Any]:
             "edits": 1 if rec.get("edited") else 0, "copies": 1 if rec.get("copies") else 0}
 
 
+class _Item:
+    """One photo in the indexes of the pair search (slots: there is one per photo of the catalog)."""
+
+    __slots__ = ("cam", "edge", "fmt", "id", "parts", "path", "serial", "size", "t", "work")
+
+    def __init__(self, rec: dict[str, Any]) -> None:
+        self.id = rec["id"]
+        self.path = rec.get("path") or ""
+        self.fmt = (rec.get("fmt") or "").upper()
+        self.t = rec.get("t") or ""
+        self.cam = rec.get("cam") or ""
+        self.serial = rec.get("serial") or ""
+        self.edge = max(rec.get("w") or 0, rec.get("h") or 0)
+        self.size = rec.get("size")
+        self.work = keep_score(rec, False)
+        self.parts = tuple(pair_work(rec).items())
+
+    @property
+    def raw(self) -> bool:
+        return self.fmt in RAW_FORMATS
+
+    @property
+    def folder(self) -> PurePosixPath:
+        return PurePosixPath(self.path).parent
+
+    @property
+    def stem(self) -> str:
+        return PurePosixPath(self.path).stem.lower()
+
+    def brief(self) -> dict[str, Any]:
+        return {"id": self.id, "file": PurePosixPath(self.path).name, "folder": short_folder(self.path)}
+
+
+def seconds_apart(a: str, b: str) -> float | None:
+    try:
+        return abs((datetime.fromisoformat(a) - datetime.fromisoformat(b)).total_seconds())
+    except ValueError:
+        return None
+
+
 def jpeg_extra(jpg: dict[str, Any], raw: dict[str, Any]) -> list[str]:
     """The parts in which the JPEG holds more than the RAW (keys of PAIR_LABELS)."""
     return [k for k, v in jpg.items() if v > raw.get(k, 0)]
@@ -238,6 +287,8 @@ def set_pair_check(entry: dict[str, Any]) -> None:
         entry.pop("jpeg_has", None)
     if entry.get("raw_missing"):
         entry["check"], entry["check_reason"] = True, RAW_MISSING
+    elif entry.get("uncertain"):  # found by name only, with a doubt: a person decides
+        entry["check"], entry["check_reason"] = True, entry["uncertain"]
     elif has:
         entry["check"], entry["check_reason"] = True, pair_reason(has)
     else:
@@ -245,15 +296,22 @@ def set_pair_check(entry: dict[str, Any]) -> None:
         entry.pop("check_reason", None)
 
 
+PAIR_KINDS = ("jpeg_with_raw", "reimported_export", "heic_with_jpeg")
+
+
+def transferable(entry: dict[str, Any]) -> bool:
+    """The JPEG holds stars, keywords or albums that jpeg_raw_transfer can carry over to its partner."""
+    return (not entry.get("raw_missing") and not entry.get("uncertain")
+            and bool(set(entry.get("jpeg_has") or []) & set(TRANSFERABLE)))
+
+
 def pair_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
-    pairs = [f for k in ("jpeg_with_raw", "reimported_export") for f in findings.get(k) or []]
+    pairs = [f for k in PAIR_KINDS for f in findings.get(k) or []]
     return {
-        "jpeg_with_raw_to_check": sum(1 for f in findings.get("jpeg_with_raw") or [] if f.get("check")),
-        "reimported_export_to_check": sum(1 for f in findings.get("reimported_export") or [] if f.get("check")),
+        **{f"{k}_to_check": sum(1 for f in findings.get(k) or [] if f.get("check")) for k in PAIR_KINDS},
         "raw_file_missing": sum(1 for f in pairs if f.get("check_reason") == RAW_MISSING),
-        "jpeg_with_raw_transferable": sum(
-            1 for f in findings.get("jpeg_with_raw") or []
-            if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)),
+        "jpeg_with_raw_transferable": sum(1 for f in findings.get("jpeg_with_raw") or [] if transferable(f)),
+        "heic_with_jpeg_transferable": sum(1 for f in findings.get("heic_with_jpeg") or [] if transferable(f)),
     }
 
 
@@ -352,8 +410,26 @@ class Analysis:
         self.unreadable = 0
         self.raw_unverified = 0  # JPEG+RAW pairs whose RAW file could not be looked at (volume offline, no access)
         self._dupes: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
-        self._moments: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        self._moments: dict[tuple, list[_Item]] = defaultdict(list)
+        self._names: dict[tuple[str, str], list[_Item]] = defaultdict(list)  # (folder, file stem) -> photos
         self.rows: list[list[Any]] = []  # compact catalog snapshot (SNAPSHOT_FIELDS), see save_snapshot
+        self._prints_old: dict[str, list[Any]] | None = None  # fingerprints of earlier runs, by path
+        self._prints_new: dict[str, list[Any]] = {}
+
+    def _fingerprint(self, path: str) -> str | None:
+        """fingerprint(), but a file of unchanged size and change time is not read over the NAS again."""
+        if self._prints_old is None:
+            self._prints_old = load_fingerprints()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = [st.st_size, st.st_mtime_ns]
+        old = self._prints_old.get(path)
+        fp = old[2] if isinstance(old, list) and len(old) == 3 and old[:2] == key else fingerprint(path)
+        if fp:
+            self._prints_new[path] = [*key, fp]
+        return fp
 
     def in_scope(self, rec: dict[str, Any]) -> bool:
         if not self.year:
@@ -377,20 +453,27 @@ class Analysis:
             kind = finding.pop("kind")
             self.findings[kind].append(_entry(rec, **finding))
         if self.check_files and rec.get("path"):
-            try:
-                os.stat(rec["path"])
-            except PermissionError:
+            state = rec.get("_fs")  # kept with the record, so a resumed or quick run need not ask the NAS again
+            if state is None:
+                try:
+                    os.stat(rec["path"])
+                    state = "ok"
+                except PermissionError:
+                    state = "denied"
+                except OSError:
+                    state = "missing"
+                rec["_fs"] = state
+            if state == "denied":
                 self.file_check_denied += 1
-            except OSError:
+            elif state == "missing":
                 self.findings["missing_file"].append(_entry(rec))
         if reasons := non_photo_reasons(rec):
             self.findings["non_photo"].append(_entry(rec, reasons=reasons))
-        fmt = (rec.get("fmt") or "").upper()
-        if rec.get("t") and (fmt in RAW_FORMATS or fmt in JPEG_FORMATS):
-            self._moments[(rec["t"], rec.get("cam") or "", rec.get("serial") or "")].append({
-                "id": rec["id"], "path": rec.get("path") or "", "raw": fmt in RAW_FORMATS,
-                "edge": max(rec.get("w") or 0, rec.get("h") or 0), "work": keep_score(rec, False),
-                "parts": pair_work(rec), "size": rec.get("size")})
+        if rec.get("path"):
+            item = _Item(rec)
+            self._names[(str(item.folder), item.stem)].append(item)
+            if item.t and (item.raw or item.fmt in JPEG_FORMATS):
+                self._moments[(item.t, item.cam, item.serial)].append(item)
         if key := duplicate_key(rec):
             self._dupes[key].append({
                 "id": rec["id"], "path": rec.get("path") or "", "size": rec.get("size"), "t": rec.get("t"),
@@ -401,6 +484,25 @@ class Analysis:
         self.finish_pairs()
         self.finish_duplicates(progress)
 
+    def _pair(self, kind: str, jpg: _Item, keep: _Item, folders: dict[str, bool], match: str | None = None,
+              uncertain: str | None = None) -> None:
+        entry: dict[str, Any] = {"id": jpg.id, "file": PurePosixPath(jpg.path).name, "bytes": jpg.size,
+                                 "folder": short_folder(jpg.path), "captured": jpg.t or keep.t or None,
+                                 "raw": keep.brief()}
+        if match:
+            entry["match"] = match
+        if PurePosixPath(jpg.path).suffix.lower() in RAW_EXTENSIONS:  # Lightroom calls a RAW file a JPEG: look first
+            uncertain = uncertain or "Dateiendung eines RAW, aber Lightroom meldet kein RAW-Format"
+        if uncertain:
+            entry["uncertain"] = uncertain
+        state = raw_file_state(keep.path, folders)
+        self.raw_unverified += state == "unknown"
+        if state == "missing":
+            entry["raw_missing"] = True
+        entry["jpeg_has"] = jpeg_extra(dict(jpg.parts), dict(keep.parts))
+        set_pair_check(entry)
+        self.findings[kind].append(entry)
+
     def finish_pairs(self) -> None:
         """JPEGs shot together with a RAW (camera RAW+JPEG), and exports imported again.
 
@@ -410,34 +512,100 @@ class Analysis:
         being offered for removal when it holds something its RAW lacks (jpeg_has: more stars, a pick
         flag, more keywords, a colour label, edits, virtual copies) or when the RAW's file is gone
         (raw_missing), because then the JPEG is the only copy of the picture.
+
+        Pairs the strict rule misses are found in two more ways (match): "name" = a RAW of the same name in
+        the same folder whose time is at most two seconds off or whose camera is written differently; "moment"
+        = the only RAW and the only JPEG of one second and camera in one folder under different names. A
+        "moment" pair, and a RAW of the same name whose time is whole hours off (time zone) or missing, is
+        marked uncertain and so always goes to "erst prüfen" (it may be a merged HDR or panorama DNG).
+
+        heic_with_jpeg: the JPEG copy an iPhone (or an export) left next to its HEIC of the same second and name.
         """
         folders: dict[str, bool] = {}
-        for (taken, _cam, _serial), items in self._moments.items():
-            raws = [i for i in items if i["raw"]]
-            if not raws:
-                continue
-            for jpg in (i for i in items if not i["raw"]):
-                named = [r for r in raws if same_name(jpg["path"], r["path"])]
+        paired: set[str] = set()
+
+        def kind_of(jpg: _Item, raw: _Item) -> str:
+            full_size = not raw.edge or jpg.edge >= 0.9 * raw.edge
+            return "jpeg_with_raw" if jpg.folder == raw.folder and full_size else "reimported_export"
+
+        for (_taken, cam, _serial), items in self._moments.items():
+            raws = [i for i in items if i.raw]
+            stills = [i for i in items if not i.raw]
+            for jpg in stills if raws else []:
+                named = [r for r in raws if same_name(jpg.path, r.path)]
                 if not named:
                     continue
                 # of several copies of the RAW: the one in the JPEG's folder, then the one worked on
-                folder = PurePosixPath(jpg["path"]).parent
-                raw = max(named, key=lambda r: (PurePosixPath(r["path"]).parent == folder, r["work"]))
-                same_folder = PurePosixPath(jpg["path"]).parent == PurePosixPath(raw["path"]).parent
-                full_size = not raw["edge"] or jpg["edge"] >= 0.9 * raw["edge"]
-                kind = "jpeg_with_raw" if same_folder and full_size else "reimported_export"
-                entry = {"id": jpg["id"], "file": PurePosixPath(jpg["path"]).name, "bytes": jpg["size"],
-                         "folder": short_folder(jpg["path"]), "captured": taken,
-                         "raw": {"id": raw["id"], "file": PurePosixPath(raw["path"]).name,
-                                 "folder": short_folder(raw["path"])}}
-                state = raw_file_state(raw["path"], folders)
-                self.raw_unverified += state == "unknown"
-                if state == "missing":
-                    entry["raw_missing"] = True
-                entry["jpeg_has"] = jpeg_extra(jpg["parts"], raw["parts"])
-                set_pair_check(entry)
-                self.findings[kind].append(entry)
+                raw = max(named, key=lambda r: (r.folder == jpg.folder, r.work))
+                self._pair(kind_of(jpg, raw), jpg, raw, folders)
+                paired.add(jpg.id)
+            # one RAW and one JPEG of this second and camera in one folder: a pair under two names
+            if cam and len(raws) == 1 and len(stills) == 1 and stills[0].id not in paired:
+                jpg, raw = stills[0], raws[0]
+                if jpg.folder == raw.folder and (not raw.edge or jpg.edge >= 0.9 * raw.edge):
+                    self._pair("jpeg_with_raw", jpg, raw, folders, match="moment",
+                               uncertain="anderer Dateiname als das RAW (gleiche Sekunde und Kamera)")
+                    paired.add(jpg.id)
+            heics = [i for i in stills if i.fmt in HEIC_FORMATS]
+            for jpg in (i for i in stills if i.fmt not in HEIC_FORMATS and i.id not in paired) if heics else ():
+                named = [h for h in heics if same_name(jpg.path, h.path)]
+                if named:
+                    heic = max(named, key=lambda h: (h.folder == jpg.folder, h.work))
+                    self._pair("heic_with_jpeg", jpg, heic, folders)
+                    paired.add(jpg.id)
         self._moments.clear()
+        self._pairs_by_name(paired, folders)
+        self._iphone_extras()
+        self._names.clear()
+
+    def _pairs_by_name(self, paired: set[str], folders: dict[str, bool]) -> None:
+        for (folder, stem), items in self._names.items():
+            for jpg in items:
+                if jpg.fmt not in JPEG_FORMATS or jpg.id in paired:
+                    continue
+                base = _COPY_SUFFIX.sub("", stem)
+                raws = [i for i in items if i.raw]
+                if base != stem:
+                    raws += [i for i in self._names.get((folder, base), ()) if i.raw]
+                if not raws:
+                    continue
+                if not jpg.t or not any(r.t for r in raws):
+                    raw = max(raws, key=lambda r: r.work)
+                    self._pair("jpeg_with_raw", jpg, raw, folders, match="name",
+                               uncertain="Aufnahmezeit fehlt: nur am Dateinamen als Paar erkannt")
+                    continue
+                gap, raw = min(((seconds_apart(jpg.t, r.t), r) for r in raws if r.t),
+                               key=lambda x: (x[0] is None, x[0] or 0, -x[1].work))
+                if gap is None:
+                    continue
+                full_size = not raw.edge or jpg.edge >= 0.9 * raw.edge
+                kind = "jpeg_with_raw" if full_size else "reimported_export"
+                if gap <= PAIR_TIME_SLACK:
+                    self._pair(kind, jpg, raw, folders, match="name")
+                elif gap % 3600 == 0 and gap <= 86400:
+                    self._pair(kind, jpg, raw, folders, match="name",
+                               uncertain=f"Aufnahmezeit weicht um {int(gap // 3600)} h vom RAW ab (Zeitzone?)")
+
+    def _iphone_extras(self) -> None:
+        """Edited versions (IMG_E1234 next to IMG_1234) and the clips of Live Photos (IMG_1234.MOV)."""
+        for (folder, stem), items in self._names.items():
+            if m := _IPHONE_EDIT.match(stem):
+                originals = [i for i in self._names.get((folder, "img_" + m.group(1)), ()) if i.fmt != "VIDEO"]
+                for item in (i for i in items if i.fmt != "VIDEO") if originals else ():
+                    self.findings["iphone_edited"].append({
+                        "id": item.id, "file": PurePosixPath(item.path).name, "bytes": item.size,
+                        "folder": short_folder(item.path), "captured": item.t or None,
+                        "original": originals[0].brief()})
+            stills = [i for i in items if i.fmt in JPEG_FORMATS or i.raw]
+            if not stills:
+                continue
+            for clip in items:
+                if (clip.fmt == "VIDEO" and PurePosixPath(clip.path).suffix.lower() in (".mov", ".mp4")
+                        and 0 < int(clip.size or 0) <= LIVE_PHOTO_MAX_BYTES):
+                    self.findings["live_photo_video"].append({
+                        "id": clip.id, "file": PurePosixPath(clip.path).name, "bytes": clip.size,
+                        "folder": short_folder(clip.path), "captured": stills[0].t or None,
+                        "photo": stills[0].brief()})
 
     def finish_duplicates(self, progress: Callable[[int, int], None] | None = None) -> None:
         groups = [g for g in self._dupes.values() if len(g) > 1]
@@ -452,7 +620,7 @@ class Analysis:
             for same in (s for s in by_size.values() if len(s) > 1):
                 by_print: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
                 for item in same:
-                    fp = fingerprint(item["path"])
+                    fp = self._fingerprint(item["path"])
                     self.unreadable += fp is None
                     by_print[fp].append(item)
                     done += 1
@@ -473,9 +641,16 @@ class Analysis:
                     self.findings["near_duplicates" if near else "possible_duplicates"].append(
                         self._group(items, verified=False))
 
+        if self._prints_new:
+            # a one-year run adds to the kept fingerprints, a run over everything replaces them
+            save_fingerprints({**(self._prints_old or {}), **self._prints_new} if self.year else self._prints_new)
+
     @staticmethod
     def _group(items: list[dict[str, Any]], verified: bool) -> dict[str, Any]:
-        ranked = sorted(items, key=lambda i: (-i["score"], len(i["path"]), i["path"]))
+        # With equal work in them, the copy in a date folder stays: a video has no capture date, so its copy
+        # under "ohne Datum" must not win over the one somebody already sorted into a year.
+        ranked = sorted(items, key=lambda i: (-i["score"], folder_dates(i["path"])[0] is None,
+                                              len(i["path"]), i["path"]))
 
         def brief(i: dict[str, Any]) -> dict[str, Any]:
             return {"id": i["id"], "file": PurePosixPath(i["path"]).name, "folder": short_folder(i["path"]),
@@ -507,11 +682,14 @@ class Analysis:
                 "duplicates": total([r for g in self.findings["duplicates"] for r in g["remove"]]),
                 "near_duplicates": total([r for g in self.findings["near_duplicates"] for r in g["remove"]]),
                 "jpeg_with_raw": total([f for f in self.findings["jpeg_with_raw"] if not f.get("check")]),
+                "heic_with_jpeg": total([f for f in self.findings["heic_with_jpeg"] if not f.get("check")]),
                 "reimported_export": total([f for f in self.findings["reimported_export"] if not f.get("check")]),
                 "non_photo": total(self.findings["non_photo"]),
             },
         }
         storage["freeable_gb"]["sum"] = round(sum(storage["freeable_gb"].values()), 2)
+        if self.findings["live_photo_video"]:  # not counted as freeable: whether the clips go is a matter of taste
+            storage["live_photo_videos_gb"] = total(self.findings["live_photo_video"])
         return {"photos_scanned": self.scanned, "photos_considered": self.considered, "storage": storage,
                 "virtual_copies_skipped": self.virtual_copies, "counts": counts,
                 "wrong_folder_by_level": dict(levels), "wrong_folder_by_target_year": dict(sorted(by_year.items())),
@@ -564,6 +742,114 @@ def result_path():
     return config_dir() / "audit" / "latest.json"
 
 
+def fingerprints_path():
+    return config_dir() / "audit" / "fingerprints.json"
+
+
+def load_fingerprints() -> dict[str, list[Any]]:
+    try:
+        data = json.loads(fingerprints_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_fingerprints(prints: dict[str, list[Any]]) -> None:
+    _write_json(fingerprints_path(), prints)
+
+
+# ---------------------------------------------------------------- records on disk
+# The records Lightroom gave for a run, page by page. While a run over the whole catalog is going they are its
+# checkpoint (audit/partial): after a restart of the service the run goes on behind the last photo read
+# instead of starting again. Of a finished run they stay (audit/records) as the base of a quick check, which
+# asks Lightroom only for what changed. Stays on the Mac.
+RESUME_MAX_AGE = 72 * 3600
+
+
+class RecordStore:
+    """One JSON line per photo, in gzip members that are appended, plus meta.json about them."""
+
+    def __init__(self, folder) -> None:
+        self.folder = folder
+        self.data = folder / "records.jsonl.gz"
+        self.meta_file = folder / "meta.json"
+
+    def meta(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.meta_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def reset(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def append(self, records: list[dict[str, Any]], **meta: Any) -> None:
+        """Add records, then note in meta how far the file is good (a write cut short is trimmed away)."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        lines = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in records)
+        fd = os.open(self.data, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as fh:
+            if records:
+                fh.write(gzip.compress(lines.encode("utf-8"), compresslevel=6))
+            fh.flush()
+            size = fh.tell()
+        _write_json(self.meta_file, {**meta, "bytes": size, "updated": time.time()})
+
+    def trim(self) -> None:
+        meta = self.meta() or {}
+        try:
+            if isinstance(meta.get("bytes"), int) and self.data.stat().st_size > meta["bytes"]:
+                os.truncate(self.data, meta["bytes"])
+        except OSError:
+            pass
+
+    def read(self) -> Iterator[dict[str, Any]]:
+        try:
+            with gzip.open(self.data, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        return
+                    if isinstance(rec, dict):
+                        yield rec
+        except (OSError, EOFError, zlib.error):
+            return
+
+    def move_to(self, folder) -> RecordStore:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.folder, folder)
+        return RecordStore(folder)
+
+
+def partial_store() -> RecordStore:
+    return RecordStore(config_dir() / "audit" / "partial")
+
+
+def record_store() -> RecordStore:
+    return RecordStore(config_dir() / "audit" / "records")
+
+
+def resumable() -> dict[str, Any] | None:
+    """The checkpoint of a run over the whole catalog that stopped part-way, if it can still be continued."""
+    meta = partial_store().meta()
+    if not meta or meta.get("cursor") is None or time.time() - float(meta.get("updated") or 0) > RESUME_MAX_AGE:
+        return None
+    return meta
+
+
+def quick_blocker() -> str | None:
+    """Why a quick check is not possible, None when it is."""
+    meta = record_store().meta()
+    if not meta or not meta.get("finished_at"):
+        return "A quick check needs one finished check of the whole catalog first: catalog_audit_start()."
+    if not meta.get("lids"):
+        return "The last full check ran with a plug-in before 0.1.33: run catalog_audit_start() once more."
+    return None
+
+
 def load_result() -> dict[str, Any] | None:
     try:
         return json.loads(result_path().read_text(encoding="utf-8"))
@@ -584,6 +870,60 @@ def load_history() -> dict[str, Any]:
         return {}
 
 
+# ---------------------------------------------------------------- clean-up log
+# What was done when: every finished check with its open points, every set of review collections and every
+# transfer from JPEG to RAW. So the state of a clean-up that takes weeks can be read without a new check.
+LOG_KEEP = 500
+OPEN_KEYS = ("jpeg_with_raw", "heic_with_jpeg", "duplicates_to_remove", "near_duplicates_to_remove",
+             "reimported_export", "non_photo", "no_date", "video_no_date", "date_in_name")
+
+
+def log_path():
+    return config_dir() / "audit" / "cleanup-log.json"
+
+
+def load_log() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(log_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def log_event(what: str, **detail: Any) -> None:
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "what": what,
+             **{k: v for k, v in detail.items() if v is not None}}
+    _write_json(log_path(), (load_log() + [entry])[-LOG_KEEP:])
+
+
+def open_points(summary: dict[str, Any]) -> dict[str, Any]:
+    """The numbers a clean-up brings down, from the summary of a check."""
+    counts, levels = summary.get("counts") or {}, summary.get("wrong_folder_by_level") or {}
+    out: dict[str, Any] = {k: int(counts.get(k) or 0) for k in OPEN_KEYS}
+    out["wrong_year"] = int(levels.get("year") or 0) + int(levels.get("decade") or 0)
+    out["wrong_month_or_day"] = sum(int(levels.get(k) or 0) for k in ("month", "day", "no_day"))
+    storage = summary.get("storage") or {}
+    out["total_gb"] = storage.get("total_gb")
+    out["freeable_gb"] = (storage.get("freeable_gb") or {}).get("sum")
+    return out
+
+
+def log_progress(limit: int = 15) -> dict[str, Any] | None:
+    """The last events and, over the checks of the whole catalog, what went down since the first one."""
+    log = load_log()
+    if not log:
+        return None
+    out: dict[str, Any] = {"events": log[::-1][:limit]}
+    checks = [e for e in log if e.get("what") == "check" and e.get("scope") == "all" and e.get("open")]
+    if len(checks) > 1:
+        first, last = checks[0]["open"], checks[-1]["open"]
+        out["since_first_check"] = {
+            "first": checks[0]["at"], "latest": checks[-1]["at"],
+            "open_points": {k: {"first": first.get(k), "now": last.get(k)} for k in last
+                            if first.get(k) != last.get(k) and (first.get(k) or last.get(k))}}
+    return out
+
+
 def save_result(result: dict[str, Any]) -> None:
     history = load_history()
     scope = str(result.get("year") or "all")
@@ -594,6 +934,8 @@ def save_result(result: dict[str, Any]) -> None:
     history[scope] = entry
     _write_json(history_path(), history)
     _write_json(result_path(), result)
+    log_event("check", scope=scope, seconds=result.get("seconds"), quick=result.get("quick"),
+              open=open_points(result.get("summary") or {}))
 
 
 def _write_json(path, data: Any) -> None:
@@ -615,17 +957,48 @@ class Job:
     ``fetch(offset, limit, refresh)`` returns an audit_page dict. With a year, ``scan(year, start)``
     walks the catalog's capture dates and paths in steps (progress is visible, the run can be stopped
     between steps); it returns {"total", "next_start", "done", "hits"}.
+
+    A run over the whole catalog writes every page to audit/partial. With ``page_after(after, limit, refresh)``
+    (plug-in 0.1.33: pages in the order of Lightroom's photo numbers) such a run can go on after a restart:
+    the records on disk are analysed again, then Lightroom is asked for the photos behind the last one.
+
+    quick: instead of every photo, ``index(start)`` gives numbers and paths of all photos and
+    ``page_lids(lids)`` the records of the new ones (and of the photos in pair findings, whose stars and
+    keywords decide what may go); everything else comes from the records of the last full run.
     """
 
     def __init__(self, fetch: Callable[[int, int, bool], dict[str, Any]], year: int | None,
-                 check_files: bool, scan: Callable[[int, int], dict[str, Any]] | None = None) -> None:
+                 check_files: bool, scan: Callable[[int, int], dict[str, Any]] | None = None, *,
+                 page_after: Callable[[int, int, bool], dict[str, Any]] | None = None,
+                 page_lids: Callable[[list[int]], dict[str, Any]] | None = None,
+                 index: Callable[[int], dict[str, Any]] | None = None,
+                 restart: bool = False, quick: bool = False) -> None:
         self.fetch = fetch
         self.scan = scan if year else None
+        self.page_after, self.page_lids, self.index = page_after, page_lids, index
+        self.quick = quick and not year
+        self.partial = None if year or self.quick else partial_store()
+        self.resume = None
+        if self.partial is not None and not restart and page_after is not None:
+            self.resume = resumable()
+        base = (record_store().meta() or {}) if self.quick else (self.resume or {})
+        if self.quick or self.resume:
+            check_files = bool(base.get("check_files"))  # as in the run this one builds on
         self.analysis = Analysis(year, check_files)
         self.state: dict[str, Any] = {"status": "running", "phase": "reading catalog", "year": year,
                                       "check_files": check_files, "started": time.time(), "total": None,
                                       "read": 0}
-        self.unsupported: set[str] = set()
+        if self.quick:
+            self.state["quick"] = True
+        if self.resume:
+            done = int(self.resume.get("read") or 0)
+            self.state.update(read=done, total=self.resume.get("total"), resumed_from=done)
+        self.unsupported: set[str] = set(base.get("unsupported") or []) if self.resume else set()
+        self.before = float((self.resume or {}).get("elapsed") or 0)  # seconds of the part before a restart
+        self.changes: dict[str, int] = {}
+        self._seen: set[str] = set()
+        self._all_lids = True
+        self._finished_store: RecordStore | None = None
         self.cancelled = threading.Event()
         self.thread = threading.Thread(target=self._run, name="catalog-audit", daemon=True)
 
@@ -680,23 +1053,136 @@ class Job:
             self.state["keep_awake"] = held
             self._work()
 
+    def _add(self, rec: dict[str, Any]) -> bool:
+        """Analyse one record; False when the photo was already seen (a page read twice after a restart)."""
+        rid = rec.get("id")
+        if not rid or rid in self._seen:
+            return False
+        self._seen.add(rid)
+        self._all_lids = self._all_lids and rec.get("lid") is not None
+        self.analysis.add(rec)
+        return True
+
+    def _elapsed(self) -> float:
+        return self.before + time.time() - self.state["started"]
+
+    def _read_catalog(self) -> None:
+        store, cursor, first = self.partial, None, True
+        if self.resume and store is not None:
+            self.state["phase"] = "resuming"
+            store.trim()
+            for rec in store.read():
+                self._add(rec)
+            cursor = self.resume["cursor"]
+            self.state["phase"] = "reading catalog"
+        elif store is not None:
+            store.reset()
+        offset = 0
+        while True:
+            self._check()
+            if cursor is not None:
+                assert self.page_after is not None
+                page = self._retry(lambda c=cursor, f=first: self.page_after(c, PAGE, f))
+            else:
+                page = self._fetch(offset)
+            first = False
+            self.unsupported.update(page.get("unsupported") or [])
+            records = page.get("photos") or []
+            fresh = [rec for rec in records if self._add(rec)]
+            total, nxt, last = int(page["total"]), int(page["next_offset"]), page.get("last")
+            self.state["total"] = total
+            self.state["read"] = nxt
+            by_number = self.page_after is not None and bool(page.get("sorted")) and last is not None
+            if store is not None:
+                store.append(fresh, cursor=last if by_number else None, read=nxt, total=total,
+                             check_files=self.state["check_files"], unsupported=sorted(self.unsupported),
+                             elapsed=round(self._elapsed()))
+            if not records or nxt >= total or (not by_number and nxt <= offset):
+                break
+            if by_number:
+                cursor = last
+            offset = nxt
+        self._finished_store = store
+
+    def _quick_read(self) -> None:
+        assert self.index is not None and self.page_lids is not None
+        index, page_lids, base = self.index, self.page_lids, record_store()
+        self.state["phase"] = "reading photo list"
+        paths: dict[int, str] = {}
+        start = 0
+        while True:
+            step = self._retry(lambda s=start: index(s))
+            for lid, path in step.get("rows") or []:
+                paths[int(lid)] = path
+            self.state.update(read=int(step["next_start"]), total=int(step["total"]))
+            if step.get("done") or int(step["next_start"]) <= start:
+                break
+            start = int(step["next_start"])
+        # photos whose stars, keywords or edits decide whether a JPEG may go are read again
+        wanted: set[str] = set()
+        for kind in PAIR_KINDS:
+            for f in ((load_result() or {}).get("findings") or {}).get(kind) or []:
+                wanted.update(i for i in (f.get("id"), (f.get("raw") or {}).get("id")) if i)
+        known: set[int] = set()
+        again: set[int] = set()
+        for rec in base.read():
+            lid = rec.get("lid")
+            if lid is None:
+                continue
+            known.add(lid)
+            if rec.get("id") in wanted and lid in paths:
+                again.add(lid)
+        new = [lid for lid in paths if lid not in known]
+        todo = sorted(again | set(new))
+        self.changes = {"new": len(new), "removed": len(known - paths.keys()), "read_again": len(again), "moved": 0}
+        self.state.update(phase="reading changed photos", read=0, total=len(todo), **self.changes)
+        fetched: dict[int, dict[str, Any]] = {}
+        for at in range(0, len(todo), PAGE):
+            page = self._retry(lambda part=todo[at:at + PAGE]: page_lids(part))
+            self.unsupported.update(page.get("unsupported") or [])
+            for rec in page.get("photos") or []:
+                if rec.get("lid") is not None:
+                    fetched[int(rec["lid"])] = rec
+            self.state["read"] = min(at + PAGE, len(todo))
+        self.state.update(phase="analysing", read=0, total=len(paths))
+        out = RecordStore(config_dir() / "audit" / "quick")
+        out.reset()
+        buffer: list[dict[str, Any]] = []
+
+        def keep(rec: dict[str, Any]) -> None:
+            if self._add(rec):
+                buffer.append(rec)
+                self.state["read"] += 1
+            if len(buffer) >= 5000:
+                out.append(buffer)
+                buffer.clear()
+
+        for rec in base.read():
+            self._check()
+            lid = rec.get("lid")
+            if lid not in paths:
+                continue  # no longer in the catalog
+            if lid in fetched:
+                rec = fetched.pop(lid)
+            elif paths[lid] and paths[lid] != rec.get("path"):
+                rec = {k: v for k, v in rec.items() if k != "_fs"}  # moved or renamed: look at the file again
+                rec["path"] = paths[lid]
+                self.changes["moved"] += 1
+            keep(rec)
+        for rec in list(fetched.values()):
+            keep(rec)
+        out.append(buffer)
+        self.state.update(moved=self.changes["moved"])
+        self._finished_store = out
+
     def _work(self) -> None:
         try:
-            if self.scan:
-                self._scan_year()
-            offset = 0
-            while True:
-                self._check()
-                page = self._fetch(offset)
-                self.unsupported.update(page.get("unsupported") or [])
-                for rec in page.get("photos") or []:
-                    self.analysis.add(rec)
-                self.state["total"] = int(page["total"])
-                nxt = int(page["next_offset"])
-                self.state["read"] = nxt
-                if nxt <= offset or nxt >= int(page["total"]):
-                    break
-                offset = nxt
+            if self.quick:
+                self._quick_read()
+            else:
+                if self.scan:
+                    self._scan_year()
+                self._read_catalog()
             self._check()
             self.state["phase"] = "checking duplicate candidates"
 
@@ -708,14 +1194,24 @@ class Job:
             finished = time.time()
             result = {
                 "finished_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(finished)),
-                "seconds": round(finished - self.state["started"]),
+                "seconds": round(self.before + finished - self.state["started"]),
                 "year": self.state["year"], "check_files": self.state["check_files"],
                 "unsupported_keys": sorted(self.unsupported),
                 "summary": self.analysis.summary(), "findings": self.analysis.findings,
             }
+            if self.quick:
+                result["quick"] = True
+                result["based_on"] = (record_store().meta() or {}).get("full_run")
+                result["changes"] = self.changes
             save_result(result)
             if not result["year"]:  # a one-year run must not replace the snapshot of the whole catalog
                 save_snapshot(self.analysis.rows, {"finished_at": result["finished_at"], "year": None})
+                if self._finished_store is not None:  # the records become the base of the next quick check
+                    self._finished_store.append(
+                        [], finished_at=result["finished_at"], check_files=result["check_files"],
+                        lids=self._all_lids, count=len(self._seen), unsupported=result["unsupported_keys"],
+                        full_run=result.get("based_on") or result["finished_at"])
+                    self._finished_store.move_to(record_store().folder)
             self.analysis.rows = []
             self.state.update(status="done", phase="done", seconds=result["seconds"])
         except Cancelled:
@@ -735,10 +1231,12 @@ class Job:
             total, done = self.state.get("total_photos"), self.state.get("scanned") or 0
         else:
             total, done = self.state.get("total"), self.state.get("read") or 0
-        if total and done and phase in ("reading catalog", "scanning catalog by capture year"):
+        if total and done and phase in ("reading catalog", "scanning catalog by capture year",
+                                        "reading photo list", "reading changed photos", "analysing"):
             out["percent"] = round(100 * done / total, 1)
-            if phase == "reading catalog":
-                out["eta_seconds"] = round(elapsed * (total - done) / done)
+            since = done - int(self.state.get("resumed_from") or 0)  # read since this start, not before a restart
+            if phase == "reading catalog" and since > 0:
+                out["eta_seconds"] = round(elapsed * (total - done) / since)
         return out
 
 
@@ -747,13 +1245,13 @@ _job: Job | None = None
 
 
 def start(fetch: Callable[[int, int, bool], dict[str, Any]], year: int | None, check_files: bool,
-          scan: Callable[[int, int], dict[str, Any]] | None = None) -> tuple[bool, Job]:
-    """Start a run unless one is running. Returns (started, job)."""
+          scan: Callable[[int, int], dict[str, Any]] | None = None, **more: Any) -> tuple[bool, Job]:
+    """Start a run unless one is running. Returns (started, job). more: see Job (page_after, quick, ...)."""
     global _job
     with _lock:
         if _job is not None and _job.state["status"] == "running":
             return False, _job
-        _job = Job(fetch, year, check_files, scan).start()
+        _job = Job(fetch, year, check_files, scan, **more).start()
         return True, _job
 
 
@@ -783,6 +1281,7 @@ SINGLE = {
     "missing_file": "Datei fehlt",
     "video_no_date": "Videos ohne Aufnahmedatum",
     "date_in_name": "Datum steht im Dateinamen",
+    "live_photo_video": "Live-Photo-Videos",
 }
 
 
@@ -848,6 +1347,17 @@ def review_groups(result: dict[str, Any], kind: str, year: int | None = None,
                  "photo_ids": [f["id"] for f in items if not f.get("check")]},
                 {"set": "Duplikate", "name": "JPEG neben RAW – erst prüfen",
                  "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
+    if kind == "heic_with_jpeg":
+        items = findings.get(kind, [])
+        return [{"set": "Duplikate", "name": "JPEG neben HEIC – entfernen",
+                 "photo_ids": [f["id"] for f in items if not f.get("check")]},
+                {"set": "Duplikate", "name": "JPEG neben HEIC – erst prüfen",
+                 "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
+    if kind == "iphone_edited":
+        items = findings.get(kind, [])
+        return [{"set": "iPhone", "name": "bearbeitete Fassung (IMG_E)", "photo_ids": [f["id"] for f in items]},
+                {"set": "iPhone", "name": "Original zur bearbeiteten Fassung",
+                 "photo_ids": list(dict.fromkeys(f["original"]["id"] for f in items))}], "edited + original"
     if kind == "reimported_export":
         items = findings.get(kind, [])
         return [{"set": "Sonstiges", "name": SINGLE[kind],

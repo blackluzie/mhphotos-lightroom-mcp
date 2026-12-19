@@ -7,7 +7,7 @@ cd "$repo_dir"
 branch=$(git rev-parse --abbrev-ref HEAD)
 [ "$branch" = main ] || { echo "Dieser Ordner steht auf '$branch', nicht auf main. Nichts geändert." >&2; exit 1; }
 if [ "${1:-}" != --yes ]; then
-  printf 'Der Neustart des Dienstes bricht eine laufende Katalog-Prüfung ab. Fortfahren? [j/N] '
+  printf 'Der Neustart des Dienstes unterbricht eine laufende Katalog-Prüfung (ab Plugin 0.1.33 setzt der nächste Start sie fort). Fortfahren? [j/N] '
   read -r answer
   case "$answer" in j|J|y|Y) ;; *) echo 'Abgebrochen, nichts geändert.'; exit 0 ;; esac
 fi

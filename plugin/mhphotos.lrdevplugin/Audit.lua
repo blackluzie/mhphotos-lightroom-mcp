@@ -28,12 +28,40 @@ end
 
 local function catalog() return LrApplication.activeCatalog() end
 
+-- The photo list in the order of Lightroom's own photo numbers (localIdentifier), with those numbers next
+-- to it. The order then stays the same when the list is read again, so a catalog check can go on after the
+-- last photo it has seen (args.after) instead of counting on an offset. Without the numbers: Lightroom's order.
+local function sortedPhotos()
+  local photos = catalog():getAllPhotos()
+  local keyed = {}
+  for i, p in ipairs(photos) do
+    local lid = p.localIdentifier
+    if type(lid) ~= 'number' then return photos, nil end
+    keyed[i] = { lid = lid, photo = p }
+  end
+  table.sort(keyed, function(a, b) return a.lid < b.lid end)
+  local sorted, lids = {}, {}
+  for i, e in ipairs(keyed) do sorted[i] = e.photo; lids[i] = e.lid end
+  return sorted, lids
+end
+
 local function allPhotos(refresh)
   local now = os.time()
   if refresh or not cached or now - cached.at > CACHE_TTL then
-    cached = { at = now, photos = catalog():getAllPhotos() }
+    local photos, lids = sortedPhotos()
+    cached = { at = now, photos = photos, lids = lids }
   end
   return cached.photos
+end
+
+-- How many photos of the sorted list have a number up to this one (binary search).
+local function countUpTo(lids, after)
+  local lo, hi = 0, #lids
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if lids[mid] <= after then lo = mid else hi = mid - 1 end
+  end
+  return lo
 end
 
 local function cachedList(refresh)
@@ -141,16 +169,44 @@ local function yearPhotos(year, refresh)
 end
 
 -- args: offset (default 0), limit (default 1000, max 2000), refresh (re-read the photo list),
--- year (four digits: only photos of that capture year or year folder)
+-- year (four digits: only photos of that capture year or year folder).
+-- Since 0.1.33 (whole catalog only): after = go on behind the photo with this number (replaces offset),
+-- lids = exactly these photos (max 2000). Every photo carries lid; the page says last (the number of its last
+-- photo) when the list is sorted by number.
 function Audit.page(args)
   local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
   local limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 1000), MAX_LIMIT))
   local year = args.year ~= nil and checkYear(args.year) or nil
+  local after = not year and tonumber(args.after) or nil
   -- with a year, a finished scan is reused; the photo list is only re-read when asked for
-  local photos = year and yearPhotos(year, args.refresh == true) or allPhotos(args.refresh == true or offset == 0)
+  local photos = year and yearPhotos(year, args.refresh == true)
+    or allPhotos(args.refresh == true or (offset == 0 and not after and args.lids == nil))
+  local lids = not year and cached.lids or nil
   local slice = {}
-  for i = offset + 1, math.min(offset + limit, #photos) do slice[#slice + 1] = photos[i] end
+  if not year and type(args.lids) == 'table' then
+    if not lids then error('this Lightroom gives no photo numbers', 0) end
+    if #args.lids > MAX_LIMIT then error('at most ' .. MAX_LIMIT .. ' lids', 0) end
+    if not cached.byLid then
+      cached.byLid = {}
+      for i, lid in ipairs(lids) do cached.byLid[lid] = photos[i] end
+    end
+    for _, lid in ipairs(args.lids) do
+      local p = cached.byLid[tonumber(lid)]
+      if p then slice[#slice + 1] = p end
+    end
+    offset = 0
+  else
+    if after then
+      if not lids then error('this Lightroom gives no photo numbers', 0) end
+      offset = countUpTo(lids, after)
+    end
+    for i = offset + 1, math.min(offset + limit, #photos) do slice[#slice + 1] = photos[i] end
+  end
   local out = { total = #photos, offset = offset, next_offset = offset + #slice, photos = {}, unsupported = {} }
+  if lids and args.lids == nil then
+    out.sorted = true
+    out.last = lids[offset + #slice] or after
+  end
   if #slice == 0 then return out end
 
   local cat = catalog()
@@ -189,6 +245,7 @@ function Audit.page(args)
     if type(crop) ~= 'table' then crop = {} end
     out.photos[#out.photos + 1] = {
       id = r.uuid,
+      lid = type(photo.localIdentifier) == 'number' and photo.localIdentifier or nil,
       path = r.path,
       size = r.fileSize,
       fmt = nonEmpty(r.fileFormat),
@@ -221,6 +278,28 @@ function Audit.page(args)
     }
   end
   return out
+end
+
+-- The numbers and paths of all photos, in steps: what a quick check needs to see which photos are new, gone
+-- or moved since the last full check. args: start (0 = re-read the photo list), limit (default 20000, max
+-- 50000). Returns total, next_start, done, rows = { { lid, path } }.
+function Audit.index(args)
+  local start = math.max(0, math.floor(tonumber(args.start) or 0))
+  local limit = math.max(1, math.min(math.floor(tonumber(args.limit) or 20000), 50000))
+  local photos = allPhotos(start == 0)
+  local lids = cached.lids
+  if not lids then error('this Lightroom gives no photo numbers', 0) end
+  local cat, rows = catalog(), {}
+  local last = math.min(start + limit, #photos)
+  for first = start + 1, last, SCOPE_CHUNK do
+    local slice = {}
+    for i = first, math.min(first + SCOPE_CHUNK - 1, last) do slice[#slice + 1] = photos[i] end
+    local raw = batch(cat, slice, { 'path' }, false) or {}
+    for n, p in ipairs(slice) do
+      rows[#rows + 1] = { lids[first + n - 1], (raw[p] or {}).path or '' }
+    end
+  end
+  return { total = #photos, next_start = last, done = last >= #photos, rows = rows }
 end
 
 -- ---------------------------------------------------------------- photos by capture date

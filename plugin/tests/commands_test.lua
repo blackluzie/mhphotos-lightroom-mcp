@@ -475,6 +475,23 @@ local past = Commands.run('audit_page', { offset = 50, limit = 10 })
 eq(#past.photos, 0); eq(past.next_offset, 50)
 eq(#Commands.run('audit_page', { limit = 99999 }).photos, #photos, 'limit is capped, not rejected')
 
+-- 0.1.33: the list is sorted by Lightroom's photo number; a page says where it ended and can go on from there
+eq(a1.lid, p1.localIdentifier, 'every photo carries its number')
+local first = Commands.run('audit_page', { limit = 1, refresh = true })
+eq(first.sorted, true); eq(first.last, p1.localIdentifier)
+local rest = Commands.run('audit_page', { after = first.last, limit = 10 })
+eq(rest.offset, 1, 'after = behind the photo with that number'); eq(rest.photos[1].id, 'u2')
+eq(rest.next_offset, #photos); eq(rest.last, photos[#photos].localIdentifier)
+local done = Commands.run('audit_page', { after = rest.last, limit = 10 })
+eq(#done.photos, 0); eq(done.last, rest.last, 'nothing behind the last photo')
+local some = Commands.run('audit_page', { lids = { p2.localIdentifier, 987654 } })
+eq(#some.photos, 1, 'unknown numbers are left out'); eq(some.photos[1].id, 'u2'); eq(some.last, nil)
+local idx = Commands.run('audit_index', { start = 0, limit = 1 })
+eq(idx.total, #photos); eq(idx.done, false); eq(idx.next_start, 1)
+eq(idx.rows[1][1], p1.localIdentifier); eq(idx.rows[1][2], p1.raw.path)
+local idx2 = Commands.run('audit_index', { start = idx.next_start })
+eq(idx2.done, true); eq(idx2.rows[1][2], p2.raw.path); eq(#idx2.rows, #photos - 1)
+
 -- audit_page with a year: only photos of that capture year or year folder, details only for those
 local yp = Commands.run('audit_page', { year = 2026 })
 eq(yp.total, 1, 'only the 2026 photo'); eq(yp.photos[1].id, 'u2'); eq(yp.next_offset, 1)

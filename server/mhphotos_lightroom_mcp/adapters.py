@@ -246,6 +246,15 @@ class CatalogAdapter(Protocol):
     def audit_scan(self, year: int, start: int) -> dict[str, Any]:
         """One step of the capture-year scan: {"total", "next_start", "done", "hits"}."""
 
+    def audit_page_after(self, after: int, limit: int, refresh: bool = False) -> dict[str, Any]:
+        """The page behind the photo with this number (lid), in the order of the numbers (plug-in 0.1.33)."""
+
+    def audit_page_lids(self, lids: list[int]) -> dict[str, Any]:
+        """The records of exactly these photos (by number, max 2000)."""
+
+    def audit_index(self, start: int, limit: int = 20000) -> dict[str, Any]:
+        """Numbers and paths of all photos in steps: {"total", "next_start", "done", "rows": [[lid, path]]}."""
+
     def rotate_photos(self, photo_ids: list[str], degrees: int) -> dict[str, Any]:
         """Rotate clockwise by 90, 180 or 270 degrees: {"updated", "rotated", "failed", "error"}"""
 
@@ -316,6 +325,8 @@ class MockAdapter:
                   "2025-06-12T05:43:00", "Nikon Z8"),
         ]
         self._photos = {p.id: p for p in photos}
+        self._lids: dict[str, int] = {}  # Lightroom's photo numbers, given in the order the photos are first seen
+        self.moved: dict[str, str] = {}  # photo id -> new path, for tests of the quick catalog check
         # Südtirol-like sample places so location/GPS searches can be tested.
         for pid, loc, lat, lon in (
             ("p4", "Seiser Alm, Südtirol, Italien", 46.54, 11.62),
@@ -528,19 +539,42 @@ class MockAdapter:
             if p.id == "p3":
                 day = "2026-05-01"  # sample: one photo in the folder of the day before
             decade = "1900-1999" if int(day[:4]) < 2000 else f"{int(day[:4]) // 10 * 10}-{int(day[:4]) // 10 * 10 + 9}"
-            out.append({"id": p.id, "path": f"/Volumes/NAS/Fotos/{decade}/{day[:4]}/{day[:7]}/{day}/{p.filename}",
+            self._lids.setdefault(p.id, len(self._lids) + 1)
+            out.append({"id": p.id, "lid": self._lids[p.id],
+                        "path": self.moved.get(p.id) or
+                        f"/Volumes/NAS/Fotos/{decade}/{day[:4]}/{day[:7]}/{day}/{p.filename}",
                         "size": 1000 + len(p.id), "fmt": p.filename.rsplit(".", 1)[-1].upper(),
                         "w": 6000, "h": 4000, "t": p.capture_time, "cam": p.camera,
                         **({"r": p.rating} if p.rating else {})})
         return out
 
     def audit_page(self, offset, limit, refresh=False, year=None):
-        recs = self._audit_records()
+        recs = sorted(self._audit_records(), key=lambda r: r["lid"])
         if year:
             recs = [r for r in recs if r["t"][:4] == str(year) or f"/{year}/" in r["path"]]
         part = recs[offset : offset + limit]
+        out = {"total": len(recs), "offset": offset, "next_offset": offset + len(part), "photos": part,
+               "unsupported": []}
+        if not year:  # the whole catalog comes in the order of the photo numbers
+            out.update(sorted=True, last=part[-1]["lid"] if part else None)
+        return out
+
+    def audit_page_after(self, after, limit, refresh=False):
+        recs = sorted(self._audit_records(), key=lambda r: r["lid"])
+        offset = sum(1 for r in recs if r["lid"] <= after)
+        part = recs[offset : offset + limit]
         return {"total": len(recs), "offset": offset, "next_offset": offset + len(part), "photos": part,
-                "unsupported": []}
+                "unsupported": [], "sorted": True, "last": part[-1]["lid"] if part else after}
+
+    def audit_page_lids(self, lids):
+        recs = [r for r in self._audit_records() if r["lid"] in set(lids)]
+        return {"total": len(self._photos), "offset": 0, "next_offset": len(recs), "photos": recs, "unsupported": []}
+
+    def audit_index(self, start, limit=20000):
+        recs = sorted(self._audit_records(), key=lambda r: r["lid"])
+        part = recs[start : start + limit]
+        return {"total": len(recs), "next_start": start + len(part), "done": start + len(part) >= len(recs),
+                "rows": [[r["lid"], r["path"]] for r in part]}
 
     scan_step = 2  # photos per scan step in this stand-in, so tests see several steps
 

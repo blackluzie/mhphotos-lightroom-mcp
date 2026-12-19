@@ -1306,7 +1306,9 @@ AUDIT_KINDS = ", ".join(catalog_audit.KINDS)
 
 
 @mcp.tool()
-async def catalog_audit_start(year: int | None = None, check_files: bool = False) -> dict[str, Any]:
+async def catalog_audit_start(
+    year: int | None = None, check_files: bool = False, quick: bool = False, restart: bool = False
+) -> dict[str, Any]:
     """Start a read-only check of the whole catalog: photos in the wrong date folder, and duplicates.
 
     Folders are JJJJ-JJJJ/JJJJ/JJJJ-MM/JJJJ-MM-TT (decade, year, month, day; e.g.
@@ -1316,15 +1318,31 @@ async def catalog_audit_start(year: int | None = None, check_files: bool = False
     capture date or year folder): much faster, because details are read only for that year; duplicates
     are then only searched within the year. check_files also looks whether each file
     still exists on disk (slow over a NAS). Duplicate candidates (same second, camera, pixel size,
-    file type and byte size) are confirmed by a fingerprint of the first and last MiB of each file.
+    file type and byte size) are confirmed by a fingerprint of the first and last MiB of each file
+    (kept between runs, so unchanged files are not read again).
+    A run over the whole catalog that was stopped part-way (service restarted, cancelled, Lightroom closed)
+    goes on where it stopped when started again within three days (resumed_from in the answer; with the
+    check_files of the stopped run); restart=true starts from the first photo instead. Needs plug-in 0.1.33.
+    quick=true (whole catalog only, plug-in 0.1.33, after one full run): asks Lightroom only for the list of
+    photos and their paths and reads new photos and the photos of JPEG+RAW findings in full; everything else
+    comes from the last full run. Minutes instead of hours, enough to see what a clean-up round changed
+    (photos removed, moved to another folder, values carried over). It does not notice stars, keywords or
+    edits changed on other photos: run a full check from time to time.
     Changes nothing; only one run at a time.
     """
     if year is not None and not 1900 <= year <= 2200:
         return {"error": "year must be four digits"}
+    if quick and year is not None:
+        return {"error": "quick works on the whole catalog only: leave year out."}
+    if quick and (reason := catalog_audit.quick_blocker()):
+        return {"error": reason, "code": "no_full_run"}
     adapter = _adapter
     started, job = catalog_audit.start(
         lambda offset, limit, refresh: adapter.audit_page(offset, limit, refresh, year), year, check_files,
-        lambda y, start: adapter.audit_scan(y, start))
+        lambda y, start: adapter.audit_scan(y, start),
+        page_after=lambda after, limit, refresh: adapter.audit_page_after(after, limit, refresh),
+        page_lids=lambda lids: adapter.audit_page_lids(lids),
+        index=lambda start: adapter.audit_index(start), restart=restart, quick=quick)
     return {"started": started, **job.status(),
             **({} if started else {"hint": "A run is already in progress; see catalog_audit_status."})}
 
@@ -1348,6 +1366,8 @@ async def catalog_audit_status() -> dict[str, Any]:
 
     A run with year first scans the whole catalog by capture year (phase "scanning catalog by capture
     year", scanned / total_photos / matches, percent), then reads the details of the matching photos.
+    resumable: a run over the whole catalog stopped part-way and catalog_audit_start() would go on from there
+    (read of total photos). A quick run shows new, removed, moved and read_again.
     """
     job = catalog_audit.current()
     out: dict[str, Any] = job.status() if job else {"status": "none"}
@@ -1355,7 +1375,12 @@ async def catalog_audit_status() -> dict[str, Any]:
         saved = catalog_audit.load_result()
         if saved:
             out["last_result"] = {k: saved.get(k) for k in ("finished_at", "seconds", "year", "summary",
-                                                             "unsupported_keys")}
+                                                             "unsupported_keys", "quick", "based_on", "changes")
+                                  if k in saved}
+    if out["status"] != "running" and (partial := catalog_audit.resumable()):
+        out["resumable"] = {"read": partial.get("read"), "total": partial.get("total"),
+                            "check_files": partial.get("check_files"),
+                            "hint": "catalog_audit_start() goes on from here; restart=true starts over."}
     return out
 
 
@@ -1379,7 +1404,11 @@ async def catalog_audit_results(
     (the camera's JPEG next to its RAW; check=true with check_reason when the JPEG holds something the RAW
     lacks (jpeg_has: rating, flag, keywords, label, edits, copies, collections, published) or the RAW's
     file is missing (raw_missing), so the JPEG is the only copy; see jpeg_raw_transfer),
-    reimported_export (a JPEG export of a RAW that came back into the catalog; same check flag).
+    reimported_export (a JPEG export of a RAW that came back into the catalog; same check flag);
+    match="name"/"moment" = a pair found by file name or by second and camera only, uncertain = why it always
+    needs a look. heic_with_jpeg (the JPEG copy next to an iPhone HEIC of the same second and name; raw = the
+    HEIC that stays), iphone_edited (IMG_E1234 next to its original IMG_1234), live_photo_video (the short
+    clip of a Live Photo next to its picture: photo).
     year filters by capture year (wrong_folder: the target year); level filters wrong_folder; level="years"
     = wrong year or decade together (the photos that are in the wrong year, whatever their month or day).
     """
@@ -1409,7 +1438,7 @@ async def catalog_audit_results(
 # Sets this server fills with photos to look at or remove; being in one of them is no reason to keep a JPEG.
 PAIR_IGNORE_SETS = [catalog_audit.ROOT_SET, "Archiv-Kandidaten", presort.ROOT_SET]
 PAIR_USAGE_CHUNK = 1000
-PAIR_KINDS = ("jpeg_with_raw", "reimported_export")
+PAIR_KINDS = catalog_audit.PAIR_KINDS
 
 
 # The plug-in walks every collection of the catalog for this, which takes longer on a large catalog than a
@@ -1547,10 +1576,11 @@ def _transfer_line(pair: dict[str, Any], files: dict[str, str]) -> dict[str, Any
 @mcp.tool()
 async def jpeg_raw_transfer(
     year: int | None = None, limit: int = 50, collections: bool = True, confirm: bool = False,
-    ctx: Context | None = None,
+    kind: str = "jpeg_with_raw", ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Carry what a JPEG holds over to the RAW next to it, so the JPEG can go: stars, pick flag, colour label,
     keywords, title and caption, and (collections=true) the JPEG's albums get the RAW as well.
+    kind="heic_with_jpeg" does the same for a JPEG next to its HEIC (the HEIC takes the values over).
 
     Works on the jpeg_with_raw findings of the last catalog check whose JPEG holds more than its RAW
     (check=true, jpeg_has). Nothing on the RAW is lowered or overwritten: stars only go up; label, flag, title
@@ -1562,17 +1592,20 @@ async def jpeg_raw_transfer(
     """
     if not permissions.writes_enabled():
         return {"error": permissions.writes_disabled_message(), "code": "disabled"}
+    if kind not in ("jpeg_with_raw", "heic_with_jpeg"):
+        return {"error": "kind must be jpeg_with_raw or heic_with_jpeg"}
     saved = catalog_audit.load_result()
     if not saved:
         return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
-    usage = await _pair_usage_check(saved, ("jpeg_with_raw",))
+    usage = await _pair_usage_check(saved, (kind,))
     if usage.get("running"):
         return {"albums_check_running": True, "albums_checked": usage, "hint": usage["hint"]}
     if "skipped" in usage:
         return {"error": usage["skipped"], "hint": usage["hint"], "code": "plugin_error"}
     wanted = set(catalog_audit.TRANSFERABLE) - (set() if collections else {"collections"})
-    found = [f for f in saved["findings"].get("jpeg_with_raw") or []
-             if f.get("raw") and not f.get("raw_missing") and set(f.get("jpeg_has") or []) & wanted
+    found = [f for f in saved["findings"].get(kind) or []
+             if f.get("raw") and not f.get("raw_missing") and not f.get("uncertain")
+             and set(f.get("jpeg_has") or []) & wanted
              and (year is None or str(f.get("captured") or "")[:4] == str(year))]
     batch = found[: max(1, min(limit, 100))]
     if not batch:
@@ -1609,15 +1642,16 @@ async def jpeg_raw_transfer(
     if collections:
         _usage_after_transfer(batch)
     await anyio.to_thread.run_sync(_save_pair_findings, saved)
+    catalog_audit.log_event("transfer", kind=kind, year=year, pairs=len(batch), now_removable=cleared)
     changed = [p for p in done["pairs"] if p.get("changed")]
     result = {"pairs": len(batch), "raws_changed": len(changed), "now_removable": cleared,
               "still_to_check": len(batch) - cleared}
     change_id = audit.record(
-        "jpeg_raw_transfer", [p["to"] for p in changed], {"year": year, "collections": collections},
+        "jpeg_raw_transfer", [p["to"] for p in changed], {"year": year, "collections": collections, "kind": kind},
         before={p["to"]: p.get("before") or {} for p in changed}, approved_by=how, result=result)
     return {"applied": True, "change_id": change_id, **result, "still_to_check_because": left,
             "remaining": len(found) - len(batch),
-            "next": "Call again while remaining > 0, then catalog_audit_collections(kind='jpeg_with_raw')."}
+            "next": f"Call again while remaining > 0, then catalog_audit_collections(kind='{kind}')."}
 
 
 @mcp.tool()
@@ -1635,7 +1669,9 @@ async def catalog_audit_collections(
     "– erst prüfen" (JPEGs with more work than their RAW, or whose RAW file is missing; reimported_export is
     split the same way; before that Lightroom is asked which of these JPEGs sit in an album or are published,
     and those go to "erst prüfen" too: albums_checked. jpeg_raw_transfer carries stars, keywords and albums
-    over to the RAW first, so fewer JPEGs need a look). Moves and deletes nothing: the Lightroom SDK
+    over to the RAW first, so fewer JPEGs need a look). heic_with_jpeg: "JPEG neben HEIC – entfernen" and
+    "– erst prüfen"; iphone_edited: "iPhone › bearbeitete Fassung (IMG_E)" and its originals, to compare;
+    live_photo_video: one collection. Moves and deletes nothing: the Lightroom SDK
     cannot do either. Additive; running again adds to the same collections. year: only that
     capture year. level (wrong_folder only): year, month, day, decade or no_day, so each kind of
     mistake can be handled on its own; level="years" (wrong year or decade) makes one collection per
@@ -1683,6 +1719,7 @@ async def catalog_audit_collections(
         added += sum(c["added"] for c in res["collections"])
         missing += int(res.get("missing") or 0)
     result = {"collections": len(groups), "photos_added": added, "photos_no_longer_in_catalog": missing}
+    catalog_audit.log_event("collections", kind=kind, year=year, level=level, collections=len(groups), photos=added)
     change_id = audit.record("catalog_audit_collections", [], {"kind": kind, "year": year, "layout": mode},
                              approved_by=how, result=result)
     return {"applied": True, "change_id": change_id, **plan, **result,
@@ -3562,7 +3599,8 @@ async def catalog_audit_overview() -> dict[str, Any]:
     (whole catalog or single years) was last checked. pairs explains the JPEG+RAW count: how many JPEGs have a
     RAW of their name in their folder and were paired, or why not (other_time..., other_camera_name,
     other_serial_number, no_capture_time), how many share second and camera with a RAW of another name, what
-    Lightroom reports as format per file extension, and examples. Read-only, no Lightroom call.
+    Lightroom reports as format per file extension, and examples. no_date = the short form of
+    no_date_overview. Read-only, no Lightroom call.
     """
     saved = catalog_audit.load_result()
     if not saved:
@@ -3572,8 +3610,27 @@ async def catalog_audit_overview() -> dict[str, Any]:
     out = catalog_insights.overview(saved, photos)
     if photos:
         out["pairs"] = await anyio.to_thread.run_sync(catalog_insights.pair_diagnosis, photos)
+        no_date = await anyio.to_thread.run_sync(catalog_insights.no_date_overview, photos, 5)
+        out["no_date"] = {k: no_date[k] for k in ("without", "videos", "photos", "largest_folders")}
     out["history"] = {scope: h.get("finished_at") for scope, h in sorted(catalog_audit.load_history().items())}
     return out
+
+
+@mcp.tool()
+async def no_date_overview() -> dict[str, Any]:
+    """The photos and videos without a capture date: how many, how many GB, and where a date could come from.
+
+    videos / photos / without (both): files, gb, date_in_name (the file name carries the date), folder_day /
+    folder_month / folder_year (they sit in a date folder), no_hint (neither name nor folder says when).
+    by_folder_year = the year folders they sit in, largest_folders = where the space is, extensions. From the
+    snapshot of the last whole-catalog check. Read-only, no Lightroom call.
+    """
+    snap = await anyio.to_thread.run_sync(catalog_audit.load_snapshot)
+    if not snap:
+        return {"error": "No catalog snapshot yet. Run catalog_audit_start() over the whole catalog first.",
+                "code": "no_snapshot"}
+    out = await anyio.to_thread.run_sync(catalog_insights.no_date_overview, snap["photos"])
+    return {"checked_at": snap.get("finished_at"), **out}
 
 
 @mcp.tool()
@@ -3585,7 +3642,10 @@ async def cleanup_plan() -> dict[str, Any]:
     re-imported exports, non-photos, photos in the wrong year (whole folders first), photos without a capture
     date. Each step names its tool and what is then done by hand in Lightroom (the SDK cannot delete or move).
     later = month and day folders. progress compares the open points with the run before. warnings: e.g. RAW
-    files that could not be looked at. Read-only, no Lightroom call.
+    files that could not be looked at. log = the clean-up log: the last events (checks with their open points,
+    review collections made, transfers) and since_first_check, what went down since the first check of the
+    whole catalog. Also: JPEG copies next to an iPhone HEIC, Live Photo clips, edited iPhone versions.
+    Read-only, no Lightroom call.
     """
     saved = catalog_audit.load_result()
     if not saved:
@@ -3595,7 +3655,10 @@ async def cleanup_plan() -> dict[str, Any]:
     photos = snap["photos"] if snap and snap.get("finished_at") == saved.get("finished_at") else None
     scope = str(saved.get("year") or "all")
     previous = (catalog_audit.load_history().get(scope) or {}).get("previous")
-    return await anyio.to_thread.run_sync(catalog_insights.cleanup_plan, saved, photos, previous)
+    out = await anyio.to_thread.run_sync(catalog_insights.cleanup_plan, saved, photos, previous)
+    if log := catalog_audit.log_progress():
+        out["log"] = log
+    return out
 
 
 @mcp.tool()
@@ -4672,7 +4735,7 @@ TOOLSETS: dict[str, set[str]] = {
         "list_presets", "backlog_report", "list_changes",
         "catalog_audit_start", "catalog_audit_status", "catalog_audit_results", "catalog_audit_cancel",
         "photos_by_date", "suggest_locations", "list_webhooks",
-        "catalog_audit_overview", "cleanup_plan", "catalog_folder_moves", "archive_candidates", "presort_status",
+        "catalog_audit_overview", "cleanup_plan", "no_date_overview", "catalog_folder_moves", "archive_candidates", "presort_status",
         "presort_month",
         "keyword_check_start", "keyword_check_status", "keyword_check_results", "gear_usage", "trip_outline",
         "duplicate_folders", "missing_files_by_drive", "gps_gaps", "print_candidates", "calendar_candidates",

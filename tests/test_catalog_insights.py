@@ -487,3 +487,43 @@ async def test_cleanup_plan_tool_and_history_keeps_the_run_before(writes):
     assert (await server.catalog_audit_collections("wrong_folder", level="years"))["nothing_to_do"] is True
     assert "cleanup_plan" in server.TOOLSETS["read"]
 
+
+
+def test_no_date_overview_says_where_a_date_could_come_from():
+    gb = 1024 ** 3
+    photos = [
+        {"t": "2020-01-01T10:00:00", "fmt": "JPG", "folder": "/x/2020-2029/2020", "file": "a.jpg", "size": gb},
+        {"fmt": "VIDEO", "folder": "/x/2010-2019/2019/2019-12/2019-12-08", "file": "MVI_1.mov", "size": 4 * gb},
+        {"fmt": "VIDEO", "folder": "/x/Import", "file": "clip.mp4", "size": 2 * gb},
+        {"fmt": "JPG", "folder": "/x/Import", "file": "2019-12-08_19-35-23_000.jpeg", "size": gb},
+        {"fmt": "JPG", "folder": "/x/2010-2019/2018", "file": "scan.jpg", "size": gb},
+        {"fmt": "PNG", "folder": "/x/2010-2019/2018/2018-03", "file": "b.png", "size": 0},
+    ]
+    r = ci.no_date_overview(photos, top=2, today="2026-12-19")
+    assert r["catalog_files"] == 6 and r["with_capture_date"] == 1
+    assert r["without"]["files"] == 5 and r["without"]["gb"] == 8.0
+    assert r["videos"] == {"files": 2, "date_in_name": 0, "folder_day": 1, "folder_month": 0, "folder_year": 0,
+                           "no_hint": 1, "gb": 6.0, "date_in_name_gb": 0.0, "no_hint_gb": 2.0}
+    assert r["photos"]["date_in_name"] == 1 and r["photos"]["folder_year"] == 1 and r["photos"]["folder_month"] == 1
+    assert r["by_folder_year"]["kein Jahresordner"] == {"files": 2, "gb": 3.0}
+    assert r["by_folder_year"]["2018"]["files"] == 2 and r["by_folder_year"]["2019"]["gb"] == 4.0
+    assert [f["folder"] for f in r["largest_folders"]] == ["/x/2010-2019/2019/2019-12/2019-12-08", "/x/Import"]
+    assert r["extensions"][".mov"] == 1
+
+
+async def test_no_date_overview_tool_and_plan_steps_for_iphone():
+    assert (await server.no_date_overview())["code"] == "no_snapshot"
+    await server.catalog_audit_start()
+    await _finish_audit()
+    out = await server.no_date_overview()
+    assert out["catalog_files"] == 5 and out["without"]["files"] == 0
+    assert "no_date" in await server.catalog_audit_overview()
+    result = {"findings": {
+        "heic_with_jpeg": [{"id": "j", "bytes": 1024 ** 3}, {"id": "k", "check": True, "jpeg_has": ["rating"]}],
+        "live_photo_video": [{"id": "v", "bytes": 1024 ** 3}], "iphone_edited": [{"id": "e", "bytes": 5}],
+        "jpeg_with_raw": [{"id": "u", "check": True, "uncertain": "anderer Dateiname", "jpeg_has": ["rating"]}]}}
+    steps = {s["key"]: s for s in ci.cleanup_plan(result, None)["steps"]}
+    assert steps["heic_transfer"]["photos"] == 1 and steps["heic_remove"]["frees_gb"] == 1.0
+    assert steps["heic_remove"]["to_check"] == 1 and steps["live_photo_video"]["frees_gb"] == 1.0
+    assert "iphone_edited" in steps and "pairs_transfer" not in steps
+    assert steps["pairs_check"]["because"] == {"nur am Namen oder an der Sekunde als Paar erkannt": 1}
