@@ -1,6 +1,6 @@
 ---
 name: mhphotos
-description: Foto-Durchsicht mit dem MHPhotos-Lightroom-Connector wie bei „Kreuzfahrt 2026“, z. B. /mhphotos Oktober 2026; mit /mhphotos Instawoche Kreuzfahrt 2026 Posts, Stories, Reel und mhphotos.de mit Titel, Kategorie, SEO.
+description: Foto-Durchsicht mit dem MHPhotos-Lightroom-Connector wie bei „Kreuzfahrt 2026“, z. B. /mhphotos Oktober 2026; mit /mhphotos Instawoche Kreuzfahrt 2026 Posts, Stories, Reel und mhphotos.de mit Titel, Kategorie, SEO; mit /mhphotos Aufräumen (2019) den Katalog Schritt für Schritt aufräumen: JPEG neben RAW, Duplikate, falsche Jahre.
 ---
 
 # /mhphotos: eine Sammlung komplett durchgehen (wie „Kreuzfahrt 2026“)
@@ -12,6 +12,7 @@ Nichts wird gelöscht, verschoben oder veröffentlicht; das entscheidet der Eige
 Ablauf in dieser Reihenfolge, jede Phase mit kurzem Bericht:
 **0 Vorbereitung → 1 Durchsicht → 2 Sterne und Stichwörter → 3 Instagram-Zuschnitte → 4 Aussortieren in Bögen → 5 Fotobuch und Abschluss.**
 Mit „Instawoche“ im Aufruf (z. B. „/mhphotos Instawoche Kreuzfahrt 2026“) gleich Abschnitt 6.
+Mit „Aufräumen“ im Aufruf (z. B. „/mhphotos Aufräumen“ oder „/mhphotos Aufräumen 2019“) gleich Abschnitt 10.
 Wird ein Lauf in einem neuen Chat fortgesetzt, zuerst fragen bzw. aus dem letzten Bericht übernehmen, bei welcher Phase
 und welchem Bogen es weitergeht, und dort einsteigen.
 
@@ -187,6 +188,35 @@ Der Eigentümer sieht morgens „Vorsortieren › <Monat> › Kandidat 5★ / Ka
 1. `calendar_candidates(year=2027, per_month=8)`: pro Monat die besten Fotos aus diesem Monat (alle Jahre), quer, groß genug für A3.
 2. Pro Monat `get_contact_sheet(photo_ids, columns=6, cell=200)` ansehen, 2–3 Favoriten mit Begründung vorschlagen (Jahreszeit passt, keine zwei ähnlichen Motive hintereinander, Abwechslung bei Orten und Farben).
 3. `calendar_collections(year=2027, confirm=true)` mit allen Vorschlägen, oder nach Martins Wahl mit `photo_ids_by_month`. Das endgültige Bild je Monat wählt Martin in Lightroom.
+
+## 10. Aufräumen geführt („/mhphotos Aufräumen“ oder „/mhphotos Aufräumen 2019“)
+Ziel: doppelte Fotos weg (vor allem JPEGs neben ihrem RAW) und alle Fotos im richtigen Jahr. Ein Schritt pro Runde,
+nach jedem Schritt kurzer Bericht (Anzahl, frei werdende GB) und warten, bis Martin in Lightroom fertig ist.
+Mit Jahr im Aufruf `year=<Jahr>` mitgeben, wo das Werkzeug es kennt (`cleanup_plan` zeigt immer alles); ohne Jahr den ganzen Katalog.
+1. **Stand prüfen:** `catalog_audit_status`. Läuft eine Prüfung: Fortschritt nennen und aufhören, nichts parallel starten.
+   Gibt es kein Ergebnis oder ist es älter als etwa zwei Wochen: `catalog_audit_start(check_files=true)` vorschlagen
+   (ganzer Katalog rund 4 Stunden, Lightroom offen lassen; der Mac bleibt von selbst wach) und nach dem Ende weitermachen.
+2. **Fahrplan:** `cleanup_plan()` zeigen: Schritte in Reihenfolge mit Anzahl und GB, `warnings` wörtlich weitergeben
+   (z. B. RAW-Dateien, die nicht angesehen werden konnten: dann zuerst das NAS einschalten und neu prüfen).
+   Wirkt die Zahl der JPEG+RAW-Paare zu klein: `catalog_audit_overview` → `pairs` nennt, woran Paare scheitern.
+3. **JPEG neben RAW:** `jpeg_raw_transfer()` als Trockenlauf zeigen (was das RAW übernimmt), nach dem Ok mit
+   `confirm=true` wiederholen, bis `remaining` 0 ist. Dann `catalog_audit_collections(kind="jpeg_with_raw")`,
+   nach dem Ok mit `confirm=true`. Antwortet ein Aufruf `albums_check_running`: nichts ist passiert, eine Minute
+   warten und denselben Aufruf wiederholen. Danach Martin: Sammlung „Prüfen › Duplikate › JPEG neben RAW – entfernen“
+   öffnen, alles markieren, *Foto > Fotos aus Katalog und von Festplatte entfernen* (Cmd+Alt+Umschalt+Entf).
+   „– erst prüfen“ bleibt liegen, bis er sie angesehen hat. Vor dem Löschen sagen: das NAS hat meist keinen Papierkorb.
+4. **Duplikate:** `catalog_audit_collections(kind="duplicates")`, dann `near_duplicates`, dann `reimported_export`;
+   jeweils „entfernen“ wie in Schritt 3, „behalten“ nicht anfassen. `possible_duplicates` nur mit
+   `get_contact_sheet` ansehen und einzeln vorschlagen.
+5. **Keine Fotos:** `catalog_audit_collections(kind="non_photo")` (Screenshots, Messenger-Bilder): Martin entscheidet.
+6. **Richtige Jahre:** `catalog_folder_moves(level="years")`: ganze Ordner (`whole_folder`) zuerst, die zieht Martin
+   in Lightrooms Ordner-Bedienfeld auf das richtige Jahr. Für den Rest
+   `catalog_audit_collections(kind="wrong_folder", level="years")`: eine Sammlung pro Zieljahr, deren Fotos er auf den
+   Jahresordner zieht. Nie im Finder oder auf dem NAS verschieben. Monats- und Tagesordner erst danach.
+7. **Ohne Datum:** `date_in_name` (Datum steckt im Dateinamen: `write_name_dates_to_files` als Trockenlauf zeigen; es ändert die Dateien selbst, also erst ein Foto mit `limit=1` und nur nach ausdrücklichem Ok),
+   `no_date` und `video_no_date` nur berichten.
+8. **Abschluss:** neue `catalog_audit_start(check_files=true)`; danach zeigt `cleanup_plan()` unter `progress`, was
+   gegenüber dem Lauf davor erledigt ist. Die Sammlungsgruppe „Prüfen“ löscht Martin in Lightroom selbst.
 
 ## Eisenregeln
 - Alles Schreibende zuerst als Trockenlauf, `confirm=true` erst nach der Freigabe oder wenn der Block dem Vereinbarten entspricht.

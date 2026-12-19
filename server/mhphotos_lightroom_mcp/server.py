@@ -3559,7 +3559,10 @@ async def catalog_audit_overview() -> dict[str, Any]:
     """Overview of the last catalog check per year: wrong folders, duplicates, non-photos, storage, open points.
 
     Best after a run over the whole catalog (catalog_audit_start without year); history lists when each scope
-    (whole catalog or single years) was last checked. Read-only, no Lightroom call.
+    (whole catalog or single years) was last checked. pairs explains the JPEG+RAW count: how many JPEGs have a
+    RAW of their name in their folder and were paired, or why not (other_time..., other_camera_name,
+    other_serial_number, no_capture_time), how many share second and camera with a RAW of another name, what
+    Lightroom reports as format per file extension, and examples. Read-only, no Lightroom call.
     """
     saved = catalog_audit.load_result()
     if not saved:
@@ -3567,6 +3570,8 @@ async def catalog_audit_overview() -> dict[str, Any]:
     snap = catalog_audit.load_snapshot()
     photos = snap["photos"] if snap and snap.get("finished_at") == saved.get("finished_at") else None
     out = catalog_insights.overview(saved, photos)
+    if photos:
+        out["pairs"] = await anyio.to_thread.run_sync(catalog_insights.pair_diagnosis, photos)
     out["history"] = {scope: h.get("finished_at") for scope, h in sorted(catalog_audit.load_history().items())}
     return out
 

@@ -16,7 +16,15 @@ from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
-from .catalog_audit import PAIR_LABELS, TRANSFERABLE, folder_dates, level_matches
+from .catalog_audit import (
+    JPEG_FORMATS,
+    PAIR_LABELS,
+    RAW_FORMATS,
+    TRANSFERABLE,
+    folder_dates,
+    level_matches,
+    same_name,
+)
 
 GB = 1024 ** 3
 OVERVIEW_KINDS = ("wrong_folder", "no_date", "date_in_name", "video_no_date", "implausible_date", "unrecognised_folder",
@@ -66,6 +74,84 @@ def overview(result: dict[str, Any], photos: list[dict[str, Any]] | None) -> dic
         table.append(row)
     return {"checked_at": result.get("finished_at"), "scope": result.get("year") or "whole catalog",
             "years": table, "totals": (result.get("summary") or {}).get("counts", {})}
+
+
+def _seconds_apart(a: str, b: str) -> float | None:
+    try:
+        return abs((datetime.fromisoformat(a) - datetime.fromisoformat(b)).total_seconds())
+    except ValueError:
+        return None
+
+
+def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str, Any]:
+    """Why JPEGs and RAWs that look like a pair did or did not count as one in the catalog check.
+
+    The check pairs a JPEG with a RAW of the same second, camera and serial number and the same file name. Here
+    every JPEG is compared with the RAWs of its name in its folder (same_name_same_folder: paired, or the reason
+    it was not) and, failing that, with RAWs of the same second and camera under another name
+    (same_moment_other_name). formats shows what Lightroom reports per file extension.
+    """
+    by_name: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    by_folder: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_moment: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    formats: Counter[str] = Counter()
+    jpegs = []
+    for p in photos:
+        fmt = str(p.get("fmt") or "").upper()
+        name = str(p.get("file") or "")
+        formats[f"{PurePosixPath(name).suffix.lower() or '?'} = {fmt or '?'}"] += 1
+        if fmt in RAW_FORMATS:
+            by_name[(p.get("folder") or "", PurePosixPath(name).stem.lower())].append(p)
+            by_folder[p.get("folder") or ""].append(p)
+            if p.get("t"):
+                by_moment[(p["t"], p.get("cam") or "")].append(p)
+        elif fmt in JPEG_FORMATS:
+            jpegs.append(p)
+    named: Counter[str] = Counter()
+    moment: Counter[str] = Counter()
+    shown: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    def note(counter: Counter[str], reason: str, jpg: dict[str, Any], raw: dict[str, Any]) -> None:
+        counter[reason] += 1
+        if len(shown[reason]) < examples:
+            shown[reason].append({"jpeg": jpg.get("file"), "raw": raw.get("file"), "folder": jpg.get("folder"),
+                                  **({"raw_folder": raw.get("folder")} if raw.get("folder") != jpg.get("folder") else {}),
+                                  "jpeg_time": jpg.get("t"), "raw_time": raw.get("t"),
+                                  "jpeg_camera": jpg.get("cam"), "raw_camera": raw.get("cam")})
+
+    for jpg in jpegs:
+        folder, name = jpg.get("folder") or "", str(jpg.get("file") or "")
+        raws = by_name.get((folder, PurePosixPath(name).stem.lower()))
+        if not raws:  # IMG_5-2.jpg next to IMG_5.cr2: only folders with few RAWs are searched name by name
+            near = by_folder.get(folder) or []
+            raws = [r for r in near if same_name(name, str(r.get("file") or ""))] if len(near) <= 2000 else []
+        if raws:
+            raw = next((r for r in raws if r.get("t") == jpg.get("t") and (r.get("cam") or "") == (jpg.get("cam") or "")
+                        and (r.get("serial") or "") == (jpg.get("serial") or "")), None)
+            if raw:
+                note(named, "paired", jpg, raw)
+                continue
+            raw = raws[0]
+            if not jpg.get("t") or not raw.get("t"):
+                reason = "no_capture_time"
+            elif raw["t"] != jpg["t"]:
+                gap = _seconds_apart(jpg["t"], raw["t"])
+                reason = ("other_time_within_2s" if gap is not None and gap <= 2
+                          else "other_time_whole_hours" if gap is not None and gap % 3600 == 0 and gap <= 86400
+                          else "other_time")
+            elif (raw.get("cam") or "") != (jpg.get("cam") or ""):
+                reason = "other_camera_name"
+            else:
+                reason = "other_serial_number"
+            note(named, reason, jpg, raw)
+            continue
+        same = by_moment.get((jpg.get("t") or "", jpg.get("cam") or "")) if jpg.get("t") else None
+        if same:
+            here = next((r for r in same if r.get("folder") == folder), None)
+            note(moment, "same_folder" if here else "other_folder", jpg, here or same[0])
+    return {"jpegs": len(jpegs), "raws": sum(len(v) for v in by_folder.values()),
+            "same_name_same_folder": dict(named), "same_moment_other_name": dict(moment),
+            "formats": dict(formats.most_common(30)), "examples": dict(shown)}
 
 
 def folder_moves(result: dict[str, Any], photos: list[dict[str, Any]] | None, year: int | None = None,
