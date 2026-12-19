@@ -496,6 +496,9 @@ async def test_pair_tools_with_a_plug_in_that_cannot_answer(monkeypatch):
     dry = await server.catalog_audit_collections("jpeg_with_raw")
     assert "unknown command" in dry["albums_checked"]["skipped"] and "0.1.31" in dry["albums_checked"]["hint"]
     assert (await server.jpeg_raw_transfer())["code"] == "plugin_error"
+    monkeypatch.setattr(a, "pair_usage", lambda *_a: {"usage": {}, "published_error": "no publish services"})
+    partly = (await server.catalog_audit_collections("jpeg_with_raw"))["albums_checked"]
+    assert partly["published_not_checked"] == "no publish services" and partly["checked"] == 2
     monkeypatch.delenv("MHPHOTOS_ALLOW_WRITES")
     assert (await server.jpeg_raw_transfer(confirm=True))["code"] == "disabled"
 

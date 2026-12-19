@@ -1420,6 +1420,7 @@ async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR
     raw_of = {pid: (f.get("raw") or {}).get("id") for pid, f in by_id.items()}
     ids = list(dict.fromkeys([*by_id, *(r for r in raw_of.values() if r)]))
     usage: dict[str, Any] = {}
+    publish_error = None
     for n, start in enumerate(range(0, len(ids), PAIR_USAGE_CHUNK)):
         res = await _run(_adapter.pair_usage, ids[start:start + PAIR_USAGE_CHUNK], PAIR_IGNORE_SETS, n == 0)
         if _is_error(res):
@@ -1428,6 +1429,7 @@ async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR
                             "Lightroom). Reload the plug-in and try again before removing JPEGs."}
         if isinstance(res.get("usage"), dict):
             usage.update(res["usage"])
+        publish_error = publish_error or res.get("published_error")
     in_album = published = 0
     for pid, f in by_id.items():
         use = usage.get(pid) or {}
@@ -1452,7 +1454,10 @@ async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR
         else:
             catalog_audit.set_pair_check(f)
     await anyio.to_thread.run_sync(_save_pair_findings, saved)
-    return {"checked": len(by_id), "in_album": in_album, "published": published}
+    out: dict[str, Any] = {"checked": len(by_id), "in_album": in_album, "published": published}
+    if publish_error:  # Lightroom did not list its publish services: only albums were looked at
+        out["published_not_checked"] = str(publish_error)
+    return out
 
 
 def _save_pair_findings(saved: dict[str, Any]) -> None:
