@@ -67,6 +67,7 @@ async def test_audit_writes_snapshot_history_and_overview():
     y2026 = next(r for r in ov["years"] if r["year"] == "2026")
     assert y2026["photos"] == 3 and y2026["wrong_folder"] == 1 and y2026["open_points"] >= 1
     assert ov["history"]["all"] == ov["checked_at"]
+    assert ov["pairs"]["raws"] >= 1 and "same_name_same_folder" in ov["pairs"]
 
     moves = await server.catalog_folder_moves()
     [m] = moves["items"]
@@ -77,6 +78,32 @@ async def test_audit_writes_snapshot_history_and_overview():
     await _finish_audit()
     assert set(ca.load_history()) == {"all", "2025"}
     assert len(ca.load_snapshot()["photos"]) == 5, "a year run keeps the snapshot of the whole catalog"
+
+
+def test_pair_diagnosis_names_why_a_jpeg_is_not_a_pair():
+    def photo(file, fmt, t="2020-05-01T10:00:00", cam="A7", folder="/x/2020-05-01", **more):
+        return {"file": file, "fmt": fmt, "t": t, "cam": cam, "folder": folder, **more}
+    photos = [
+        photo("a.arw", "RAW"), photo("a.jpg", "JPG"),
+        photo("b.arw", "RAW"), photo("b.jpg", "JPG", t="2020-05-01T10:00:01"),
+        photo("c.arw", "RAW", t="2020-05-01T12:00:00"), photo("c-2.jpg", "JPG", t="2020-05-01T11:00:00"),
+        photo("d.arw", "RAW", t="2020-05-02T08:00:00"), photo("d.jpg", "JPG", t="2020-05-02T08:00:00", cam="ILCE-7"),
+        photo("e.arw", "RAW", t="2020-05-03T08:00:00", serial="1"),
+        photo("e.jpg", "JPG", t="2020-05-03T08:00:00", serial="2"),
+        photo("f.arw", "RAW", t=None), photo("f.jpg", "JPG"),
+        photo("DSC1.srf", "RAW", t="2010-04-05T14:50:20"), photo("2010-04-05_14-50-20.jpg", "JPG", t="2010-04-05T14:50:20"),
+        photo("g.jpg", "JPG", t="2021-01-01T00:00:00"), photo("small.dng", "JPG"),
+    ]
+    d = ci.pair_diagnosis(photos, examples=1)
+    assert d["jpegs"] == 9 and d["raws"] == 7
+    assert d["same_name_same_folder"] == {
+        "paired": 1, "other_time_within_2s": 1, "other_time_whole_hours": 1, "other_camera_name": 1,
+        "other_serial_number": 1, "no_capture_time": 1}
+    assert d["same_moment_other_name"] == {"same_folder": 2}
+    assert d["formats"][".dng = JPG"] == 1 and d["formats"][".arw = RAW"] == 6
+    assert d["examples"]["other_camera_name"] == [{
+        "jpeg": "d.jpg", "raw": "d.arw", "folder": "/x/2020-05-01", "jpeg_time": "2020-05-02T08:00:00",
+        "raw_time": "2020-05-02T08:00:00", "jpeg_camera": "ILCE-7", "raw_camera": "A7"}]
 
 
 def test_folder_moves_whole_folder():
