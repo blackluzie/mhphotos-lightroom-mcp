@@ -160,6 +160,9 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
      carried over and stay in *erst prüfen*.
    - `catalog_audit_collections(kind="jpeg_with_raw", confirm=true)` first asks Lightroom which of the JPEGs sit
      in an album without their RAW or are published (`albums_checked`); those go to *erst prüfen* as well.
+     Lightroom goes through every collection for that, which takes minutes on a large catalog: the call then
+     answers `albums_check_running` and has done nothing yet; call it again a minute later (same for
+     `jpeg_raw_transfer`). The answer is reused for five minutes (plug-in 0.1.32 keeps its list for 15).
    - In Lightroom open *Prüfen › Duplikate › JPEG neben RAW – entfernen*, select all and use *Photo > Remove
      Photos from Catalog and Disk* there (Cmd+Opt+Shift+Delete); plain Delete only takes them out of the
      collection. A NAS usually has no trash.

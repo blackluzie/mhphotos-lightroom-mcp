@@ -11,6 +11,8 @@ import random
 import re
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -1410,11 +1412,73 @@ PAIR_USAGE_CHUNK = 1000
 PAIR_KINDS = ("jpeg_with_raw", "reimported_export")
 
 
+# The plug-in walks every collection of the catalog for this, which takes longer on a large catalog than a
+# connector waits for one call. So the question runs in the background: a call waits a while for the answer
+# and otherwise says that it is still running; the next call picks the answer up.
+PAIR_USAGE_WAIT = 40.0  # seconds one tool call waits for the answer
+PAIR_USAGE_KEEP = 300.0  # seconds a finished answer is reused (the plug-in keeps its own list for longer)
+_usage_run: dict[str, Any] | None = None
+
+
+def _fetch_pair_usage(ids: list[str], run: dict[str, Any]) -> None:
+    usage: dict[str, Any] = {}
+    result: dict[str, Any] = {"usage": usage, "published_error": None}
+    try:
+        for n, start in enumerate(range(0, len(ids), PAIR_USAGE_CHUNK)):
+            res = _adapter.pair_usage(ids[start:start + PAIR_USAGE_CHUNK], PAIR_IGNORE_SETS, n == 0)
+            if isinstance(res.get("usage"), dict):
+                usage.update(res["usage"])
+            result["published_error"] = result["published_error"] or res.get("published_error")
+    except NotFoundError as exc:
+        result = {"error": str(exc)}
+    except BridgeUnavailable as exc:
+        result = {"error": str(exc)}
+    except BridgeError as exc:
+        result = {"error": f"Lightroom reported: {exc}"}
+    except Exception as exc:  # noqa: BLE001 - the thread must always leave an answer behind
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    run["done_at"] = time.monotonic()
+    run["result"] = result
+
+
+async def _pair_usage(key: tuple[Any, ...], ids: list[str]) -> dict[str, Any] | None:
+    """The plug-in's answer for these photos, or None while it is still being worked out."""
+    global _usage_run
+    run = _usage_run
+    now = time.monotonic()
+    if run is None or run["key"] != key or (run["result"] is not None and now - run["done_at"] > PAIR_USAGE_KEEP):
+        run = {"key": key, "started": now, "result": None, "done_at": None}
+        _usage_run = run
+        threading.Thread(target=_fetch_pair_usage, args=(ids, run), name="pair-usage", daemon=True).start()
+    deadline = now + PAIR_USAGE_WAIT
+    while run["result"] is None and time.monotonic() < deadline:
+        await anyio.sleep(0.05)
+    result = run["result"]
+    if result is not None and "error" in result and _usage_run is run:
+        _usage_run = None  # a failed question is asked again next time
+    return result
+
+
+def _usage_after_transfer(batch: list[dict[str, Any]]) -> None:
+    """The RAWs now sit in their JPEGs' albums: note it in the kept answer, so it stays true."""
+    run = _usage_run
+    if not run or not run["result"] or "usage" not in run["result"]:
+        return
+    usage = run["result"]["usage"]
+    for f in batch:
+        albums = (usage.get(f["id"]) or {}).get("collections") or []
+        raw_id = (f.get("raw") or {}).get("id")
+        if albums and raw_id:
+            entry = usage.setdefault(raw_id, {})
+            entry["collections"] = list(dict.fromkeys([*(entry.get("collections") or []), *albums]))
+
+
 async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR_KINDS) -> dict[str, Any]:
     """Ask Lightroom which JPEGs of the pair findings sit in an album or are published, and note it in the saved
     result: such a JPEG moves to "erst prüfen" (jpeg_has gets collections / published). Read-only in Lightroom.
 
-    Returns {"checked", "in_album", "published"} or {"skipped": reason} when the plug-in cannot answer.
+    Returns {"checked", "in_album", "published"}, {"running": True, ...} while Lightroom is still going through
+    its collections (call again), or {"skipped": reason} when the plug-in cannot answer.
     """
     by_id = {f["id"]: f for k in kinds for f in saved["findings"].get(k) or []}
     if not by_id:
@@ -1422,17 +1486,17 @@ async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR
     # the RAWs are asked too: an album that already holds the RAW is no reason to keep the JPEG
     raw_of = {pid: (f.get("raw") or {}).get("id") for pid, f in by_id.items()}
     ids = list(dict.fromkeys([*by_id, *(r for r in raw_of.values() if r)]))
-    usage: dict[str, Any] = {}
-    publish_error = None
-    for n, start in enumerate(range(0, len(ids), PAIR_USAGE_CHUNK)):
-        res = await _run(_adapter.pair_usage, ids[start:start + PAIR_USAGE_CHUNK], PAIR_IGNORE_SETS, n == 0)
-        if _is_error(res):
-            return {"skipped": res["error"],
-                    "hint": "Albums and published photos were not checked (needs plug-in 0.1.31 and a connected "
-                            "Lightroom). Reload the plug-in and try again before removing JPEGs."}
-        if isinstance(res.get("usage"), dict):
-            usage.update(res["usage"])
-        publish_error = publish_error or res.get("published_error")
+    res = await _pair_usage((saved.get("finished_at"), kinds, len(ids)), ids)
+    if res is None:
+        return {"running": True, "photos": len(by_id),
+                "hint": "Lightroom is still going through its collections (a few minutes on a large catalog). "
+                        "Nothing was done yet: call again in about a minute."}
+    if "error" in res:
+        return {"skipped": res["error"],
+                "hint": "Albums and published photos were not checked (needs plug-in 0.1.31 and a connected "
+                        "Lightroom). Reload the plug-in and try again before removing JPEGs."}
+    usage = res["usage"]
+    publish_error = res.get("published_error")
     in_album = published = 0
     for pid, f in by_id.items():
         use = usage.get(pid) or {}
@@ -1502,6 +1566,8 @@ async def jpeg_raw_transfer(
     if not saved:
         return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
     usage = await _pair_usage_check(saved, ("jpeg_with_raw",))
+    if usage.get("running"):
+        return {"albums_check_running": True, "albums_checked": usage, "hint": usage["hint"]}
     if "skipped" in usage:
         return {"error": usage["skipped"], "hint": usage["hint"], "code": "plugin_error"}
     wanted = set(catalog_audit.TRANSFERABLE) - (set() if collections else {"collections"})
@@ -1540,6 +1606,8 @@ async def jpeg_raw_transfer(
         for key in f.get("jpeg_has") or []:
             label = catalog_audit.PAIR_LABELS.get(key, key)
             left[label] = left.get(label, 0) + 1
+    if collections:
+        _usage_after_transfer(batch)
     await anyio.to_thread.run_sync(_save_pair_findings, saved)
     changed = [p for p in done["pairs"] if p.get("changed")]
     result = {"pairs": len(batch), "raws_changed": len(changed), "now_removable": cleared,
@@ -1585,6 +1653,8 @@ async def catalog_audit_collections(
     if not saved:
         return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
     usage = await _pair_usage_check(saved, (kind,)) if kind in PAIR_KINDS else None
+    if usage and usage.get("running"):
+        return {"albums_check_running": True, "kind": kind, "albums_checked": usage, "hint": usage["hint"]}
     if year is not None and kind != "wrong_folder":
         saved = {**saved, "findings": {**saved["findings"], kind: [
             i for i in saved["findings"].get(kind, [])
