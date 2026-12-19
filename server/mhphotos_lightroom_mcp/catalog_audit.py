@@ -585,8 +585,12 @@ def load_history() -> dict[str, Any]:
 
 def save_result(result: dict[str, Any]) -> None:
     history = load_history()
-    history[str(result.get("year") or "all")] = {"finished_at": result.get("finished_at"),
-                                                 "summary": result.get("summary")}
+    scope = str(result.get("year") or "all")
+    entry: dict[str, Any] = {"finished_at": result.get("finished_at"), "summary": result.get("summary")}
+    before = history.get(scope)
+    if isinstance(before, dict) and before.get("summary"):  # the run before this one, to show progress
+        entry["previous"] = {"finished_at": before.get("finished_at"), "summary": before.get("summary")}
+    history[scope] = entry
     _write_json(history_path(), history)
     _write_json(result_path(), result)
 
@@ -776,16 +780,35 @@ SINGLE = {
 }
 
 
+LEVELS = ("year", "month", "day", "decade", "no_day", "years")
+
+
+def level_matches(finding: dict[str, Any], level: str | None) -> bool:
+    """level "years" = the photo sits in the wrong year or decade (year + decade), whatever its month or day."""
+    if not level:
+        return True
+    if level == "years":
+        return finding.get("level") in ("year", "decade")
+    return finding.get("level") == level
+
+
 def review_groups(result: dict[str, Any], kind: str, year: int | None = None,
                   level: str | None = None) -> tuple[list[dict[str, Any]], str]:
     """Collections to create for one kind: [{set, name, photo_ids}], plus how they are cut.
 
-    level (wrong_folder only): year, month, day, decade or no_day.
+    level (wrong_folder only): year, month, day, decade, no_day, or years (year + decade, one collection per
+    target year).
     """
     findings = result["findings"]
     if kind == "wrong_folder":
         items = [f for f in findings["wrong_folder"]
-                 if (not year or f["expected"][:4] == str(year)) and (not level or f.get("level") == level)]
+                 if (not year or f["expected"][:4] == str(year)) and level_matches(f, level)]
+        if level == "years":  # years first: one collection per target year, to drag onto the year folder
+            by_year: dict[str, list[str]] = defaultdict(list)
+            for f in items:
+                by_year[f["expected"][:4]].append(f["id"])
+            return [{"set": "Jahr falsch", "name": f"→ {y}", "photo_ids": ids}
+                    for y, ids in sorted(by_year.items())], "one collection per target year"
         by_day: dict[str, list[str]] = defaultdict(list)
         for f in items:
             by_day[f["expected"]].append(f["id"])

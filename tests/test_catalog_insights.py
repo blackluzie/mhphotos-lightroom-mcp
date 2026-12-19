@@ -382,3 +382,81 @@ def test_http_service_offers_new_tools(monkeypatch, app):
     http_service.register_tools(srv2, writes=False)
     names = {t.name for t in asyncio.run(srv2.list_tools())}
     assert "presort_apply" not in names and "mhphotos_sync_gear_usage" not in names
+
+
+# ---------------------------------------------------------------- clean-up plan, years first
+def _wrong(pid, expected, level):
+    y = expected[:4]
+    return {"id": pid, "expected": expected, "level": level, "bytes": 10,
+            "expected_path": f"{ca.decade_folder(int(y))}/{y}/{expected[:7]}/{expected}"}
+
+
+def test_level_years_means_wrong_year_or_decade_and_groups_per_target_year():
+    wrong = [_wrong("a", "2019-12-08", "year"), _wrong("b", "2019-12-09", "year"), _wrong("c", "2021-01-01", "decade"),
+             _wrong("d", "2021-01-02", "no_day"), _wrong("e", "2021-01-03", "day")]
+    result = {"findings": {"wrong_folder": wrong}}
+    groups, mode = ca.review_groups(result, "wrong_folder", level="years")
+    assert mode == "one collection per target year"
+    assert [(g["set"], g["name"], g["photo_ids"]) for g in groups] == [
+        ("Jahr falsch", "→ 2019", ["a", "b"]), ("Jahr falsch", "→ 2021", ["c"])]
+    photos = [{"id": i, "folder": "/NAS/2020/Handy" if i in "ab" else "/NAS/2021"} for i in "abcde"]
+    moves = ci.folder_moves(result, photos, None, "years")
+    assert [(m["folder"], m["photos_to_move"]) for m in moves] == [("/NAS/2020/Handy", 2), ("/NAS/2021", 1)]
+
+
+def test_cleanup_plan_orders_the_steps_and_shows_progress():
+    gb = 1024 ** 3
+    pair = {"raw": {"id": "r"}, "captured": "2021-01-01T10:00:00"}
+    findings = {
+        "jpeg_with_raw": [
+            {**pair, "id": "j1", "bytes": 2 * gb},
+            {**pair, "id": "j2", "bytes": gb, "check": True, "jpeg_has": ["rating"]},
+            {**pair, "id": "j3", "bytes": gb, "check": True, "jpeg_has": ["edits"]},
+            {**pair, "id": "j4", "bytes": gb, "check": True, "raw_missing": True, "jpeg_has": ["rating"]},
+        ],
+        "duplicates": [{"keep": {"id": "k"}, "remove": [{"id": "d1", "bytes": gb}, {"id": "d2", "bytes": gb}]}],
+        "wrong_folder": [_wrong("a", "2019-12-08", "year"), _wrong("b", "2019-12-08", "year"),
+                         _wrong("n", "2021-01-02", "no_day")],
+        "date_in_name": [{"id": "x"}], "video_no_date": [{"id": "v"}],
+    }
+    result = {"finished_at": "2026-12-20 10:00:00", "year": None, "findings": findings,
+              "summary": {"raw_files_unverified": 3}}
+    photos = [{"id": "a", "folder": "/NAS/2020/Handy"}, {"id": "b", "folder": "/NAS/2020/Handy"}]
+    previous = {"finished_at": "2026-12-19 10:00:00", "summary": {
+        "counts": {"jpeg_with_raw": 9, "duplicates_to_remove": 2}, "wrong_folder_by_level": {"year": 5, "decade": 1}}}
+    plan = ci.cleanup_plan(result, photos, previous)
+    steps = {s["key"]: s for s in plan["steps"]}
+    assert list(steps) == ["pairs_transfer", "pairs_remove", "pairs_check", "duplicates", "wrong_year",
+                           "date_in_name", "no_date"]
+    assert [s["step"] for s in plan["steps"]] == list(range(1, 8))
+    assert steps["pairs_transfer"]["photos"] == 1  # j2; j4 has no RAW file left, j3 only edits
+    assert steps["pairs_remove"]["photos"] == 1 and steps["pairs_remove"]["frees_gb"] == 2.0
+    assert steps["pairs_check"]["because"] == {"Bearbeitung": 1, "RAW-Datei fehlt": 1}
+    assert steps["duplicates"]["frees_gb"] == 2.0 and plan["frees_gb"] == 4.0
+    assert steps["wrong_year"]["photos"] == 2 and steps["wrong_year"]["whole_folders"] == 1
+    assert steps["wrong_year"]["by_target_year"] == {"2019": 2}
+    assert steps["no_date"]["videos"] == 1
+    assert plan["later"]["no_day"] == 1 and "3 RAW-Dateien" in plan["warnings"][0]
+    assert plan["progress"]["open_points"]["jpeg_with_raw"] == {"before": 9, "now": 4}
+    assert plan["progress"]["open_points"]["wrong_year"] == {"before": 6, "now": 2}
+    assert "non_photo" not in plan["progress"]["open_points"]
+    assert ci.cleanup_plan({"findings": {}}, None)["steps"] == []
+
+
+async def test_cleanup_plan_tool_and_history_keeps_the_run_before(writes):
+    assert "error" in await server.cleanup_plan()
+    await server.catalog_audit_start()
+    await _finish_audit()
+    first = await server.cleanup_plan()
+    assert first["scope"] == "whole catalog" and "progress" not in first
+    assert first["later"]["day"] == 1 and first["steps"] == []  # the mock's one finding is a neighbouring day
+    await server.catalog_audit_start()
+    await _finish_audit()
+    again = await server.cleanup_plan()
+    assert again["progress"]["since"] and "previous" in ca.load_history()["all"]
+    assert "previous" not in ca.load_history()["all"]["previous"]  # only one run back is kept
+    assert "error" in await server.catalog_audit_results("wrong_folder", level="nonsense")
+    assert "error" in await server.catalog_audit_collections("wrong_folder", level="nonsense")
+    assert (await server.catalog_audit_collections("wrong_folder", level="years"))["nothing_to_do"] is True
+    assert "cleanup_plan" in server.TOOLSETS["read"]
+

@@ -202,3 +202,10 @@ Ziel: Bei RAW+JPEG-Paaren bleibt nur das RAW. Ein JPEG kommt erst in „JPEG neb
 - Gelöscht wird weiter von Hand in Lightroom: Sammlung „entfernen“ öffnen, alles markieren, Cmd+Alt+Shift+Entf.
 - Am echten Katalog noch zu prüfen: Dauer der ersten Alben-Abfrage, ob `getPublishServices` die Dienste liefert, und ob
   `lastEditTime` bei unbearbeiteten Fotos leer ist (sonst gilt jedes Foto als bearbeitet und „Bearbeitung“ sagt nichts aus).
+
+## Fahrplan und Jahre zuerst (Stand 2026-12-19, nur Server)
+
+- `cleanup_plan` zeigt aus der letzten Prüfung die Schritte in Reihenfolge mit Anzahl, frei werdendem Speicher, Werkzeug und
+  Handgriff in Lightroom; `progress` vergleicht mit dem Lauf davor (die Historie merkt sich dafür einen Lauf zurück).
+- `level="years"` fasst „falsches Jahr“ und „falsches Jahrzehnt“ zusammen. Sammlungen dazu: eine pro Zieljahr unter
+  „Prüfen › Jahr falsch“. Monats- und Tagesordner kommen danach.

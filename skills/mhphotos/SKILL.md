@@ -174,6 +174,7 @@ Der Eigentümer sieht morgens „Vorsortieren › <Monat> › Kandidat 5★ / Ka
 
 ## 8. Aufräumen und Verbinden (Plugin ab 0.1.26)
 - Nach einer Katalog-Prüfung über alles: `catalog_audit_overview`, `catalog_folder_moves` (ganze Ordner zuerst), `archive_candidates`.
+- Aufräumen: mit `cleanup_plan` beginnen (Schritte in Reihenfolge, Anzahl, frei werdende GB, Fortschritt zum Lauf davor). JPEG neben RAW: erst `jpeg_raw_transfer`, dann `catalog_audit_collections(kind="jpeg_with_raw")`. Jahre zuerst: `level="years"` bei `catalog_folder_moves` und `catalog_audit_collections(kind="wrong_folder")` (eine Sammlung pro Zieljahr). Gelöscht und verschoben wird nur von Hand in Lightroom.
 - Stichwörter: `keyword_check_start` → `keyword_check_results("duplicates")` → `merge_keywords` nach Freigabe, danach in Lightroom „Nicht verwendete Stichwörter löschen“.
 - Was online ist: `mark_online_in_lightroom` (Trockenlauf, dann `confirm=true`), z. B. einmal pro Woche. Abgleich gegen den
   letzten Katalog-Check (schnell); Fotos, die danach importiert wurden, mit `live_check=true` oder neuem `catalog_audit_start`.

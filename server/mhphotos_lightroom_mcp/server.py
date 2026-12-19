@@ -1378,7 +1378,8 @@ async def catalog_audit_results(
     lacks (jpeg_has: rating, flag, keywords, label, edits, copies, collections, published) or the RAW's
     file is missing (raw_missing), so the JPEG is the only copy; see jpeg_raw_transfer),
     reimported_export (a JPEG export of a RAW that came back into the catalog; same check flag).
-    year filters by capture year (wrong_folder: the target year); level filters wrong_folder.
+    year filters by capture year (wrong_folder: the target year); level filters wrong_folder; level="years"
+    = wrong year or decade together (the photos that are in the wrong year, whatever their month or day).
     """
     if kind not in catalog_audit.KINDS:
         return {"error": f"kind must be one of: {AUDIT_KINDS}"}
@@ -1390,7 +1391,9 @@ async def catalog_audit_results(
         key = "expected" if kind == "wrong_folder" else "name_date" if kind == "date_in_name" else "captured"
         items = [i for i in items if str(i.get(key) or "")[:4] == str(year)]
     if level is not None:
-        items = [i for i in items if i.get("level") == level]
+        if level not in catalog_audit.LEVELS:
+            return {"error": f"level must be one of: {', '.join(catalog_audit.LEVELS)}"}
+        items = [i for i in items if catalog_audit.level_matches(i, level)]
     if kind == "wrong_folder":
         items = sorted(items, key=lambda i: (i["expected"], i["id"]))
     limit, offset = max(1, min(limit, 200)), max(0, offset)
@@ -1567,11 +1570,15 @@ async def catalog_audit_collections(
     over to the RAW first, so fewer JPEGs need a look). Moves and deletes nothing: the Lightroom SDK
     cannot do either. Additive; running again adds to the same collections. year: only that
     capture year. level (wrong_folder only): year, month, day, decade or no_day, so each kind of
-    mistake can be handled on its own. near_duplicates: "nahezu gleich – entfernen" / "– behalten".
+    mistake can be handled on its own; level="years" (wrong year or decade) makes one collection per
+    target year instead, "Prüfen › Jahr falsch › → 2019", to drag onto the year folder: years first, month
+    and day folders later. near_duplicates: "nahezu gleich – entfernen" / "– behalten".
     Dry run unless confirm=true; needs operator opt-in.
     """
     if kind not in catalog_audit.KINDS:
         return {"error": f"kind must be one of: {AUDIT_KINDS}"}
+    if level is not None and level not in catalog_audit.LEVELS:
+        return {"error": f"level must be one of: {', '.join(catalog_audit.LEVELS)}"}
     if not permissions.writes_enabled():
         return {"error": permissions.writes_disabled_message(), "code": "disabled"}
     saved = catalog_audit.load_result()
@@ -3495,6 +3502,28 @@ async def catalog_audit_overview() -> dict[str, Any]:
 
 
 @mcp.tool()
+async def cleanup_plan() -> dict[str, Any]:
+    """The clean-up plan from the last catalog check: what to do next, in order, with photo counts and the GB
+    each step frees. Start here when the user wants to tidy the catalog.
+
+    steps: JPEGs next to their RAW (carry stars/keywords/albums over, then remove), verified and near duplicates,
+    re-imported exports, non-photos, photos in the wrong year (whole folders first), photos without a capture
+    date. Each step names its tool and what is then done by hand in Lightroom (the SDK cannot delete or move).
+    later = month and day folders. progress compares the open points with the run before. warnings: e.g. RAW
+    files that could not be looked at. Read-only, no Lightroom call.
+    """
+    saved = catalog_audit.load_result()
+    if not saved:
+        return {"error": "No finished catalog check yet. Start one with catalog_audit_start (without year for the "
+                         "whole catalog, check_files=true to find missing files)."}
+    snap = catalog_audit.load_snapshot()
+    photos = snap["photos"] if snap and snap.get("finished_at") == saved.get("finished_at") else None
+    scope = str(saved.get("year") or "all")
+    previous = (catalog_audit.load_history().get(scope) or {}).get("previous")
+    return await anyio.to_thread.run_sync(catalog_insights.cleanup_plan, saved, photos, previous)
+
+
+@mcp.tool()
 async def catalog_folder_moves(
     year: int | None = None, level: str | None = None, limit: int = 50, offset: int = 0
 ) -> dict[str, Any]:
@@ -3502,7 +3531,8 @@ async def catalog_folder_moves(
 
     Each entry: folder, photos_to_move, targets (expected folder path -> photos), levels, and whole_folder=true
     when every photo of the folder belongs into one target, so the folder can be dragged onto its parent (or
-    renamed) in Lightroom's Folders panel in one step. year = target year, level = year|month|day|decade|no_day.
+    renamed) in Lightroom's Folders panel in one step. year = target year, level = year|month|day|decade|no_day,
+    or years (wrong year or decade together: the list for "get every photo into its year").
     Biggest folders first. Read-only, from the last catalog check.
     """
     saved = catalog_audit.load_result()
@@ -4567,7 +4597,8 @@ TOOLSETS: dict[str, set[str]] = {
         "list_presets", "backlog_report", "list_changes",
         "catalog_audit_start", "catalog_audit_status", "catalog_audit_results", "catalog_audit_cancel",
         "photos_by_date", "suggest_locations", "list_webhooks",
-        "catalog_audit_overview", "catalog_folder_moves", "archive_candidates", "presort_status", "presort_month",
+        "catalog_audit_overview", "cleanup_plan", "catalog_folder_moves", "archive_candidates", "presort_status",
+        "presort_month",
         "keyword_check_start", "keyword_check_status", "keyword_check_results", "gear_usage", "trip_outline",
         "duplicate_folders", "missing_files_by_drive", "gps_gaps", "print_candidates", "calendar_candidates",
         "weekly_report", "photo_stats",
