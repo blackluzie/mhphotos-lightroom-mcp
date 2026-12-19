@@ -1003,6 +1003,9 @@ function Commands.audit_page(args) return Audit.page(args) end
 -- Read only: one step of the capture-year scan (progress for the server, stops between steps).
 function Commands.audit_scan(args) return Audit.scan(args) end
 
+-- Numbers and paths of all photos for a quick catalog check (0.1.33).
+function Commands.audit_index(args) return Audit.index(args) end
+
 -- Read only: photos captured in a date range, with rating, flag, place, GPS, title/caption presence.
 function Commands.photos_by_date(args) return Audit.range(args) end
 

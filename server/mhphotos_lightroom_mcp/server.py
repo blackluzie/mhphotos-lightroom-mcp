@@ -1306,7 +1306,9 @@ AUDIT_KINDS = ", ".join(catalog_audit.KINDS)
 
 
 @mcp.tool()
-async def catalog_audit_start(year: int | None = None, check_files: bool = False) -> dict[str, Any]:
+async def catalog_audit_start(
+    year: int | None = None, check_files: bool = False, quick: bool = False, restart: bool = False
+) -> dict[str, Any]:
     """Start a read-only check of the whole catalog: photos in the wrong date folder, and duplicates.
 
     Folders are JJJJ-JJJJ/JJJJ/JJJJ-MM/JJJJ-MM-TT (decade, year, month, day; e.g.
@@ -1316,15 +1318,31 @@ async def catalog_audit_start(year: int | None = None, check_files: bool = False
     capture date or year folder): much faster, because details are read only for that year; duplicates
     are then only searched within the year. check_files also looks whether each file
     still exists on disk (slow over a NAS). Duplicate candidates (same second, camera, pixel size,
-    file type and byte size) are confirmed by a fingerprint of the first and last MiB of each file.
+    file type and byte size) are confirmed by a fingerprint of the first and last MiB of each file
+    (kept between runs, so unchanged files are not read again).
+    A run over the whole catalog that was stopped part-way (service restarted, cancelled, Lightroom closed)
+    goes on where it stopped when started again within three days (resumed_from in the answer; with the
+    check_files of the stopped run); restart=true starts from the first photo instead. Needs plug-in 0.1.33.
+    quick=true (whole catalog only, plug-in 0.1.33, after one full run): asks Lightroom only for the list of
+    photos and their paths and reads new photos and the photos of JPEG+RAW findings in full; everything else
+    comes from the last full run. Minutes instead of hours, enough to see what a clean-up round changed
+    (photos removed, moved to another folder, values carried over). It does not notice stars, keywords or
+    edits changed on other photos: run a full check from time to time.
     Changes nothing; only one run at a time.
     """
     if year is not None and not 1900 <= year <= 2200:
         return {"error": "year must be four digits"}
+    if quick and year is not None:
+        return {"error": "quick works on the whole catalog only: leave year out."}
+    if quick and (reason := catalog_audit.quick_blocker()):
+        return {"error": reason, "code": "no_full_run"}
     adapter = _adapter
     started, job = catalog_audit.start(
         lambda offset, limit, refresh: adapter.audit_page(offset, limit, refresh, year), year, check_files,
-        lambda y, start: adapter.audit_scan(y, start))
+        lambda y, start: adapter.audit_scan(y, start),
+        page_after=lambda after, limit, refresh: adapter.audit_page_after(after, limit, refresh),
+        page_lids=lambda lids: adapter.audit_page_lids(lids),
+        index=lambda start: adapter.audit_index(start), restart=restart, quick=quick)
     return {"started": started, **job.status(),
             **({} if started else {"hint": "A run is already in progress; see catalog_audit_status."})}
 
@@ -1348,6 +1366,8 @@ async def catalog_audit_status() -> dict[str, Any]:
 
     A run with year first scans the whole catalog by capture year (phase "scanning catalog by capture
     year", scanned / total_photos / matches, percent), then reads the details of the matching photos.
+    resumable: a run over the whole catalog stopped part-way and catalog_audit_start() would go on from there
+    (read of total photos). A quick run shows new, removed, moved and read_again.
     """
     job = catalog_audit.current()
     out: dict[str, Any] = job.status() if job else {"status": "none"}
@@ -1355,7 +1375,12 @@ async def catalog_audit_status() -> dict[str, Any]:
         saved = catalog_audit.load_result()
         if saved:
             out["last_result"] = {k: saved.get(k) for k in ("finished_at", "seconds", "year", "summary",
-                                                             "unsupported_keys")}
+                                                             "unsupported_keys", "quick", "based_on", "changes")
+                                  if k in saved}
+    if out["status"] != "running" and (partial := catalog_audit.resumable()):
+        out["resumable"] = {"read": partial.get("read"), "total": partial.get("total"),
+                            "check_files": partial.get("check_files"),
+                            "hint": "catalog_audit_start() goes on from here; restart=true starts over."}
     return out
 
 

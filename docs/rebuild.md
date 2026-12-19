@@ -121,5 +121,6 @@ Dateinamen wird mit `exiftool` in JPEG-Dateien geschrieben (vorher Kopie nach `~
 
 Works from any directory: it pulls the latest `main` into its own checkout (fast-forward only, and only when the
 checkout is on `main`) and runs `rebuild-mac.sh --apply --start` with the settings saved by the last rebuild.
-Restarting the service ends a running catalog check, so it asks first (`--yes` skips the question). Afterwards
+Restarting the service interrupts a running catalog check, so it asks first (`--yes` skips the question); with
+plug-in 0.1.33 the next `catalog_audit_start()` goes on where the run stopped. Afterwards
 reload the plug-in in Lightroom's Plug-in Manager.

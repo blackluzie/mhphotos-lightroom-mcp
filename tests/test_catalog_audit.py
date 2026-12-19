@@ -1,5 +1,7 @@
 """Catalog audit: wrong date folders, duplicates, review collections."""
 
+import dataclasses
+
 import anyio
 import pytest
 from mhphotos_lightroom_mcp import catalog_audit as ca
@@ -635,3 +637,133 @@ async def test_cleanup_log_records_checks_collections_and_transfers(monkeypatch)
     ca.log_event("check", scope="all", open={**log[0]["open"], "jpeg_with_raw": 0})
     since = ca.log_progress()["since_first_check"]["open_points"]
     assert since["jpeg_with_raw"] == {"first": 2, "now": 0}
+
+
+# ---------------------------------------------------------------- resume, quick check, kept fingerprints
+async def test_a_stopped_run_goes_on_behind_the_last_photo_read(monkeypatch):
+    monkeypatch.setattr(ca, "PAGE", 2)
+    monkeypatch.setattr(ca, "RETRY_SECONDS", 0)
+    a = server._adapter
+    first_pages, real_after = [], a.audit_page_after
+    real_page = a.audit_page
+
+    def page(offset, limit, refresh=False, year=None):
+        first_pages.append(offset)
+        return real_page(offset, limit, refresh, year)
+
+    def dead(*_args):
+        raise RuntimeError("Lightroom closed")
+
+    monkeypatch.setattr(a, "audit_page", page)
+    monkeypatch.setattr(a, "audit_page_after", dead)
+    await server.catalog_audit_start(check_files=True)
+    st = await _finish()
+    assert st["status"] == "failed" and st["resumable"]["read"] == 2 and st["resumable"]["total"] == 5
+    assert st["resumable"]["check_files"] is True
+
+    seen = []
+
+    def after(cursor, limit, refresh=False):
+        seen.append((cursor, refresh))
+        return real_after(cursor, limit, refresh)
+
+    monkeypatch.setattr(a, "audit_page_after", after)
+    again = await server.catalog_audit_start()
+    assert again["resumed_from"] == 2 and again["check_files"] is True, "goes on as the stopped run was started"
+    st = await _finish()
+    assert st["status"] == "done" and "resumable" not in st
+    assert first_pages == [0], "the first page is not asked for again"
+    assert seen[0] == (2, True) and [c for c, _ in seen] == [2, 4]
+    assert st["last_result"]["summary"]["photos_considered"] == 5
+    meta = ca.record_store().meta()
+    assert meta["count"] == 5 and meta["lids"] is True and ca.partial_store().meta() is None
+    assert {r["id"] for r in ca.record_store().read()} == {"p1", "p2", "p3", "p4", "p5"}
+    assert all(r["_fs"] == "missing" for r in ca.record_store().read()), "the file check is kept with the record"
+
+
+async def test_restart_starts_from_the_first_photo(monkeypatch):
+    monkeypatch.setattr(ca, "PAGE", 2)
+    a = server._adapter
+    await server.catalog_audit_start()
+    await _finish()
+    ca.partial_store().append([{"id": "old", "lid": 1}], cursor=1, read=1, total=5, check_files=False)
+    assert (await server.catalog_audit_status())["resumable"]["read"] == 1
+    calls, real = [], a.audit_page
+
+    def page(offset, limit, refresh=False, year=None):
+        calls.append(offset)
+        return real(offset, limit, refresh, year)
+
+    monkeypatch.setattr(a, "audit_page", page)
+    started = await server.catalog_audit_start(restart=True)
+    assert "resumed_from" not in started
+    st = await _finish()
+    assert calls == [0] and st["last_result"]["summary"]["photos_considered"] == 5
+
+
+def test_record_store_drops_a_write_that_was_cut_short(tmp_path):
+    store = ca.RecordStore(tmp_path / "partial")
+    store.append([{"id": "a"}, {"id": "b"}], cursor=2)
+    with open(store.data, "ab") as fh:
+        fh.write(b"\x1f\x8b\x08 half a page")
+    assert [r["id"] for r in store.read()] == ["a", "b"], "reading stops at the damage"
+    store.trim()
+    store.append([{"id": "c"}], cursor=3)
+    assert [r["id"] for r in store.read()] == ["a", "b", "c"] and store.meta()["cursor"] == 3
+
+
+async def test_quick_check_reads_only_what_changed(monkeypatch):
+    from mhphotos_lightroom_mcp.adapters import Photo
+    assert (await server.catalog_audit_start(quick=True))["code"] == "no_full_run"
+    assert "whole catalog" in (await server.catalog_audit_start(quick=True, year=2026))["error"]
+    a = await _pairs_on_mock(monkeypatch)  # a full run: 7 photos, j1 and j2 are JPEGs next to the RAWs p1 and p2
+    full = (await server.catalog_audit_status())["last_result"]
+    assert full["summary"]["counts"]["wrong_folder"] == 1 and "quick" not in full
+
+    del a._photos["j1"]  # removed in Lightroom
+    a._photos["n1"] = Photo("n1", "IMG_0009.jpg", 0, "none", (), "2026-05-03T09:00:00", "Canon EOS R5")  # imported
+    a.moved["p3"] = "/Volumes/NAS/Fotos/2020-2029/2026/2026-05/2026-05-02/IMG_0003.dng"  # dragged to its day
+    a._photos["j2"] = dataclasses.replace(a._photos["j2"], rating=0)  # stars carried over, JPEG now plain
+    pages, lids = [], []
+    real_lids = a.audit_page_lids
+    monkeypatch.setattr(a, "audit_page", lambda *args: pages.append(args))
+    monkeypatch.setattr(a, "audit_page_lids", lambda wanted: lids.append(list(wanted)) or real_lids(wanted))
+    started = await server.catalog_audit_start(quick=True)
+    assert started["started"] is True and started["quick"] is True
+    st = await _finish()
+    assert st["status"] == "done" and pages == [], "no page of the whole catalog is read"
+    last = st["last_result"]
+    assert last["quick"] is True and last["based_on"] == full["finished_at"]
+    assert last["changes"] == {"new": 1, "removed": 1, "read_again": 3, "moved": 1}
+    assert len(lids) == 1 and len(lids[0]) == 4, "the new photo and the photos of the pair findings"
+    counts = last["summary"]["counts"]
+    assert last["summary"]["photos_considered"] == 7 and counts["wrong_folder"] == 0
+    assert counts["jpeg_with_raw"] == 1 and counts["jpeg_with_raw_to_check"] == 0
+    assert {p["id"] for p in ca.load_snapshot()["photos"]} == {"p1", "p2", "p3", "p4", "p5", "j2", "n1"}
+    assert ca.load_log()[-1]["quick"] is True
+    # the records of the quick run are the base of the next one
+    meta = ca.record_store().meta()
+    assert meta["count"] == 7 and meta["full_run"] == full["finished_at"]
+    await server.catalog_audit_start(quick=True)
+    again = (await _finish())["last_result"]
+    assert again["changes"] == {"new": 0, "removed": 0, "read_again": 2, "moved": 0}
+    assert again["based_on"] == full["finished_at"]
+
+
+def test_fingerprints_are_kept_between_runs(tmp_path, monkeypatch):
+    for name in ("a.dng", "b.dng"):
+        (tmp_path / name).write_bytes(b"same bytes")
+
+    def run():
+        an = ca.Analysis()
+        an.add(rec("a", f"{tmp_path}/a.dng", size=10))
+        an.add(rec("b", f"{tmp_path}/b.dng", size=10))
+        an.finish_duplicates()
+        return an.findings["duplicates"]
+
+    assert len(run()) == 1 and len(ca.load_fingerprints()) == 2
+    monkeypatch.setattr(ca, "fingerprint", lambda _path: pytest.fail("the file was read again"))
+    assert len(run()) == 1
+    (tmp_path / "b.dng").write_bytes(b"other bytes")  # same size, new change time: must be read again
+    with pytest.raises(pytest.fail.Exception):
+        run()

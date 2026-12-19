@@ -194,8 +194,11 @@ Ziel: doppelte Fotos weg (vor allem JPEGs neben ihrem RAW) und alle Fotos im ric
 nach jedem Schritt kurzer Bericht (Anzahl, frei werdende GB) und warten, bis Martin in Lightroom fertig ist.
 Mit Jahr im Aufruf `year=<Jahr>` mitgeben, wo das Werkzeug es kennt (`cleanup_plan` zeigt immer alles); ohne Jahr den ganzen Katalog.
 1. **Stand prüfen:** `catalog_audit_status`. Läuft eine Prüfung: Fortschritt nennen und aufhören, nichts parallel starten.
+   Zeigt der Status `resumable`: ein Lauf wurde unterbrochen, `catalog_audit_start()` setzt ihn fort.
    Gibt es kein Ergebnis oder ist es älter als etwa zwei Wochen: `catalog_audit_start(check_files=true)` vorschlagen
    (ganzer Katalog rund 4 Stunden, Lightroom offen lassen; der Mac bleibt von selbst wach) und nach dem Ende weitermachen.
+   Nach einer Aufräumrunde reicht `catalog_audit_start(quick=true)` (Minuten): sieht entfernte, verschobene und neue
+   Fotos, aber keine geänderten Sterne oder Stichwörter an anderen Fotos.
 2. **Fahrplan:** `cleanup_plan()` zeigen: Schritte in Reihenfolge mit Anzahl und GB, `warnings` wörtlich weitergeben
    (z. B. RAW-Dateien, die nicht angesehen werden konnten: dann zuerst das NAS einschalten und neu prüfen).
    Wirkt die Zahl der JPEG+RAW-Paare zu klein: `catalog_audit_overview` → `pairs` nennt, woran Paare scheitern.
@@ -205,6 +208,9 @@ Mit Jahr im Aufruf `year=<Jahr>` mitgeben, wo das Werkzeug es kennt (`cleanup_pl
    warten und denselben Aufruf wiederholen. Danach Martin: Sammlung „Prüfen › Duplikate › JPEG neben RAW – entfernen“
    öffnen, alles markieren, *Foto > Fotos aus Katalog und von Festplatte entfernen* (Cmd+Alt+Umschalt+Entf).
    „– erst prüfen“ bleibt liegen, bis er sie angesehen hat. Vor dem Löschen sagen: das NAS hat meist keinen Papierkorb.
+   Dasselbe für iPhone-Fotos mit `kind="heic_with_jpeg"` (JPEG-Kopie neben dem HEIC): erst
+   `jpeg_raw_transfer(kind="heic_with_jpeg")`, dann `catalog_audit_collections(kind="heic_with_jpeg")`.
+   `iphone_edited` (IMG_E neben dem Original) und `live_photo_video` nur als Sammlung zum Ansehen anbieten.
 4. **Duplikate:** `catalog_audit_collections(kind="duplicates")`, dann `near_duplicates`, dann `reimported_export`;
    jeweils „entfernen“ wie in Schritt 3, „behalten“ nicht anfassen. `possible_duplicates` nur mit
    `get_contact_sheet` ansehen und einzeln vorschlagen.
@@ -213,10 +219,11 @@ Mit Jahr im Aufruf `year=<Jahr>` mitgeben, wo das Werkzeug es kennt (`cleanup_pl
    in Lightrooms Ordner-Bedienfeld auf das richtige Jahr. Für den Rest
    `catalog_audit_collections(kind="wrong_folder", level="years")`: eine Sammlung pro Zieljahr, deren Fotos er auf den
    Jahresordner zieht. Nie im Finder oder auf dem NAS verschieben. Monats- und Tagesordner erst danach.
-7. **Ohne Datum:** `date_in_name` (Datum steckt im Dateinamen: `write_name_dates_to_files` als Trockenlauf zeigen; es ändert die Dateien selbst, also erst ein Foto mit `limit=1` und nur nach ausdrücklichem Ok),
+7. **Ohne Datum:** zuerst `no_date_overview()` zeigen (Videos und Fotos mit GB, und woher ein Datum kommen könnte). `date_in_name` (Datum steckt im Dateinamen: `write_name_dates_to_files` als Trockenlauf zeigen; es ändert die Dateien selbst, also erst ein Foto mit `limit=1` und nur nach ausdrücklichem Ok),
    `no_date` und `video_no_date` nur berichten.
-8. **Abschluss:** neue `catalog_audit_start(check_files=true)`; danach zeigt `cleanup_plan()` unter `progress`, was
-   gegenüber dem Lauf davor erledigt ist. Die Sammlungsgruppe „Prüfen“ löscht Martin in Lightroom selbst.
+8. **Abschluss:** `catalog_audit_start(quick=true)`, alle paar Runden ein voller Lauf mit `check_files=true`; danach
+   zeigt `cleanup_plan()` unter `progress`, was gegenüber dem Lauf davor erledigt ist, und unter `log` das Protokoll
+   aller Runden. Die Sammlungsgruppe „Prüfen“ löscht Martin in Lightroom selbst.
 
 ## Eisenregeln
 - Alles Schreibende zuerst als Trockenlauf, `confirm=true` erst nach der Freigabe oder wenn der Block dem Vereinbarten entspricht.

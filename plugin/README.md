@@ -73,6 +73,13 @@ not yet checked, or checked with a note:
 - [ ] 0.1.31: `catalog_audit_collections(kind="jpeg_with_raw")` (dry run) shows `albums_checked` with counts, not
       `skipped`; note how long the first call takes on the real catalog (it walks every collection once). A JPEG
       that is in an album or in a publish service lands in *erst prüfen*
+- [ ] 0.1.33: `catalog_audit_start()` over the whole catalog: `catalog_audit_status` counts up as before (the photo
+      list is now sorted by Lightroom's photo number); note whether the first page takes noticeably longer. Stop
+      the service part-way (`scripts/update-mac.sh`), then `catalog_audit_status` shows `resumable` and
+      `catalog_audit_start()` answers with `resumed_from` and finishes with the full photo count
+- [ ] 0.1.33: after a finished full run `catalog_audit_start(quick=true)`: note how long "reading photo list" takes
+      for the whole catalog; `changes` in the result names new, removed and moved photos correctly after deleting
+      and moving a few in Lightroom
 - [ ] 0.1.32: a second `jpeg_raw_transfer` right after a confirmed one answers at once (the plug-in keeps its
       album list instead of walking every collection again)
 - [ ] 0.1.31: `jpeg_raw_transfer(limit=1)` dry run, then `confirm=true` on one pair: the RAW shows the JPEG's stars,

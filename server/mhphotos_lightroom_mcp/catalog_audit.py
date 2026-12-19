@@ -15,10 +15,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
+import zlib
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -411,6 +413,23 @@ class Analysis:
         self._moments: dict[tuple, list[_Item]] = defaultdict(list)
         self._names: dict[tuple[str, str], list[_Item]] = defaultdict(list)  # (folder, file stem) -> photos
         self.rows: list[list[Any]] = []  # compact catalog snapshot (SNAPSHOT_FIELDS), see save_snapshot
+        self._prints_old: dict[str, list[Any]] | None = None  # fingerprints of earlier runs, by path
+        self._prints_new: dict[str, list[Any]] = {}
+
+    def _fingerprint(self, path: str) -> str | None:
+        """fingerprint(), but a file of unchanged size and change time is not read over the NAS again."""
+        if self._prints_old is None:
+            self._prints_old = load_fingerprints()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = [st.st_size, st.st_mtime_ns]
+        old = self._prints_old.get(path)
+        fp = old[2] if isinstance(old, list) and len(old) == 3 and old[:2] == key else fingerprint(path)
+        if fp:
+            self._prints_new[path] = [*key, fp]
+        return fp
 
     def in_scope(self, rec: dict[str, Any]) -> bool:
         if not self.year:
@@ -434,11 +453,19 @@ class Analysis:
             kind = finding.pop("kind")
             self.findings[kind].append(_entry(rec, **finding))
         if self.check_files and rec.get("path"):
-            try:
-                os.stat(rec["path"])
-            except PermissionError:
+            state = rec.get("_fs")  # kept with the record, so a resumed or quick run need not ask the NAS again
+            if state is None:
+                try:
+                    os.stat(rec["path"])
+                    state = "ok"
+                except PermissionError:
+                    state = "denied"
+                except OSError:
+                    state = "missing"
+                rec["_fs"] = state
+            if state == "denied":
                 self.file_check_denied += 1
-            except OSError:
+            elif state == "missing":
                 self.findings["missing_file"].append(_entry(rec))
         if reasons := non_photo_reasons(rec):
             self.findings["non_photo"].append(_entry(rec, reasons=reasons))
@@ -593,7 +620,7 @@ class Analysis:
             for same in (s for s in by_size.values() if len(s) > 1):
                 by_print: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
                 for item in same:
-                    fp = fingerprint(item["path"])
+                    fp = self._fingerprint(item["path"])
                     self.unreadable += fp is None
                     by_print[fp].append(item)
                     done += 1
@@ -613,6 +640,10 @@ class Analysis:
                     near = min(sizes) > 0 and max(sizes) - min(sizes) <= NEAR_DUPLICATE_SIZE * max(sizes)
                     self.findings["near_duplicates" if near else "possible_duplicates"].append(
                         self._group(items, verified=False))
+
+        if self._prints_new:
+            # a one-year run adds to the kept fingerprints, a run over everything replaces them
+            save_fingerprints({**(self._prints_old or {}), **self._prints_new} if self.year else self._prints_new)
 
     @staticmethod
     def _group(items: list[dict[str, Any]], verified: bool) -> dict[str, Any]:
@@ -706,6 +737,114 @@ def load_snapshot() -> dict[str, Any] | None:
 
 def result_path():
     return config_dir() / "audit" / "latest.json"
+
+
+def fingerprints_path():
+    return config_dir() / "audit" / "fingerprints.json"
+
+
+def load_fingerprints() -> dict[str, list[Any]]:
+    try:
+        data = json.loads(fingerprints_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_fingerprints(prints: dict[str, list[Any]]) -> None:
+    _write_json(fingerprints_path(), prints)
+
+
+# ---------------------------------------------------------------- records on disk
+# The records Lightroom gave for a run, page by page. While a run over the whole catalog is going they are its
+# checkpoint (audit/partial): after a restart of the service the run goes on behind the last photo read
+# instead of starting again. Of a finished run they stay (audit/records) as the base of a quick check, which
+# asks Lightroom only for what changed. Stays on the Mac.
+RESUME_MAX_AGE = 72 * 3600
+
+
+class RecordStore:
+    """One JSON line per photo, in gzip members that are appended, plus meta.json about them."""
+
+    def __init__(self, folder) -> None:
+        self.folder = folder
+        self.data = folder / "records.jsonl.gz"
+        self.meta_file = folder / "meta.json"
+
+    def meta(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.meta_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def reset(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def append(self, records: list[dict[str, Any]], **meta: Any) -> None:
+        """Add records, then note in meta how far the file is good (a write cut short is trimmed away)."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        lines = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in records)
+        fd = os.open(self.data, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as fh:
+            if records:
+                fh.write(gzip.compress(lines.encode("utf-8"), compresslevel=6))
+            fh.flush()
+            size = fh.tell()
+        _write_json(self.meta_file, {**meta, "bytes": size, "updated": time.time()})
+
+    def trim(self) -> None:
+        meta = self.meta() or {}
+        try:
+            if isinstance(meta.get("bytes"), int) and self.data.stat().st_size > meta["bytes"]:
+                os.truncate(self.data, meta["bytes"])
+        except OSError:
+            pass
+
+    def read(self) -> Iterator[dict[str, Any]]:
+        try:
+            with gzip.open(self.data, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        return
+                    if isinstance(rec, dict):
+                        yield rec
+        except (OSError, EOFError, zlib.error):
+            return
+
+    def move_to(self, folder) -> RecordStore:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.folder, folder)
+        return RecordStore(folder)
+
+
+def partial_store() -> RecordStore:
+    return RecordStore(config_dir() / "audit" / "partial")
+
+
+def record_store() -> RecordStore:
+    return RecordStore(config_dir() / "audit" / "records")
+
+
+def resumable() -> dict[str, Any] | None:
+    """The checkpoint of a run over the whole catalog that stopped part-way, if it can still be continued."""
+    meta = partial_store().meta()
+    if not meta or meta.get("cursor") is None or time.time() - float(meta.get("updated") or 0) > RESUME_MAX_AGE:
+        return None
+    return meta
+
+
+def quick_blocker() -> str | None:
+    """Why a quick check is not possible, None when it is."""
+    meta = record_store().meta()
+    if not meta or not meta.get("finished_at"):
+        return "A quick check needs one finished check of the whole catalog first: catalog_audit_start()."
+    if not meta.get("lids"):
+        return "The last full check ran with a plug-in before 0.1.33: run catalog_audit_start() once more."
+    return None
 
 
 def load_result() -> dict[str, Any] | None:
@@ -815,17 +954,48 @@ class Job:
     ``fetch(offset, limit, refresh)`` returns an audit_page dict. With a year, ``scan(year, start)``
     walks the catalog's capture dates and paths in steps (progress is visible, the run can be stopped
     between steps); it returns {"total", "next_start", "done", "hits"}.
+
+    A run over the whole catalog writes every page to audit/partial. With ``page_after(after, limit, refresh)``
+    (plug-in 0.1.33: pages in the order of Lightroom's photo numbers) such a run can go on after a restart:
+    the records on disk are analysed again, then Lightroom is asked for the photos behind the last one.
+
+    quick: instead of every photo, ``index(start)`` gives numbers and paths of all photos and
+    ``page_lids(lids)`` the records of the new ones (and of the photos in pair findings, whose stars and
+    keywords decide what may go); everything else comes from the records of the last full run.
     """
 
     def __init__(self, fetch: Callable[[int, int, bool], dict[str, Any]], year: int | None,
-                 check_files: bool, scan: Callable[[int, int], dict[str, Any]] | None = None) -> None:
+                 check_files: bool, scan: Callable[[int, int], dict[str, Any]] | None = None, *,
+                 page_after: Callable[[int, int, bool], dict[str, Any]] | None = None,
+                 page_lids: Callable[[list[int]], dict[str, Any]] | None = None,
+                 index: Callable[[int], dict[str, Any]] | None = None,
+                 restart: bool = False, quick: bool = False) -> None:
         self.fetch = fetch
         self.scan = scan if year else None
+        self.page_after, self.page_lids, self.index = page_after, page_lids, index
+        self.quick = quick and not year
+        self.partial = None if year or self.quick else partial_store()
+        self.resume = None
+        if self.partial is not None and not restart and page_after is not None:
+            self.resume = resumable()
+        base = (record_store().meta() or {}) if self.quick else (self.resume or {})
+        if self.quick or self.resume:
+            check_files = bool(base.get("check_files"))  # as in the run this one builds on
         self.analysis = Analysis(year, check_files)
         self.state: dict[str, Any] = {"status": "running", "phase": "reading catalog", "year": year,
                                       "check_files": check_files, "started": time.time(), "total": None,
                                       "read": 0}
-        self.unsupported: set[str] = set()
+        if self.quick:
+            self.state["quick"] = True
+        if self.resume:
+            done = int(self.resume.get("read") or 0)
+            self.state.update(read=done, total=self.resume.get("total"), resumed_from=done)
+        self.unsupported: set[str] = set(base.get("unsupported") or []) if self.resume else set()
+        self.before = float((self.resume or {}).get("elapsed") or 0)  # seconds of the part before a restart
+        self.changes: dict[str, int] = {}
+        self._seen: set[str] = set()
+        self._all_lids = True
+        self._finished_store: RecordStore | None = None
         self.cancelled = threading.Event()
         self.thread = threading.Thread(target=self._run, name="catalog-audit", daemon=True)
 
@@ -880,23 +1050,136 @@ class Job:
             self.state["keep_awake"] = held
             self._work()
 
+    def _add(self, rec: dict[str, Any]) -> bool:
+        """Analyse one record; False when the photo was already seen (a page read twice after a restart)."""
+        rid = rec.get("id")
+        if not rid or rid in self._seen:
+            return False
+        self._seen.add(rid)
+        self._all_lids = self._all_lids and rec.get("lid") is not None
+        self.analysis.add(rec)
+        return True
+
+    def _elapsed(self) -> float:
+        return self.before + time.time() - self.state["started"]
+
+    def _read_catalog(self) -> None:
+        store, cursor, first = self.partial, None, True
+        if self.resume and store is not None:
+            self.state["phase"] = "resuming"
+            store.trim()
+            for rec in store.read():
+                self._add(rec)
+            cursor = self.resume["cursor"]
+            self.state["phase"] = "reading catalog"
+        elif store is not None:
+            store.reset()
+        offset = 0
+        while True:
+            self._check()
+            if cursor is not None:
+                assert self.page_after is not None
+                page = self._retry(lambda c=cursor, f=first: self.page_after(c, PAGE, f))
+            else:
+                page = self._fetch(offset)
+            first = False
+            self.unsupported.update(page.get("unsupported") or [])
+            records = page.get("photos") or []
+            fresh = [rec for rec in records if self._add(rec)]
+            total, nxt, last = int(page["total"]), int(page["next_offset"]), page.get("last")
+            self.state["total"] = total
+            self.state["read"] = nxt
+            by_number = self.page_after is not None and bool(page.get("sorted")) and last is not None
+            if store is not None:
+                store.append(fresh, cursor=last if by_number else None, read=nxt, total=total,
+                             check_files=self.state["check_files"], unsupported=sorted(self.unsupported),
+                             elapsed=round(self._elapsed()))
+            if not records or nxt >= total or (not by_number and nxt <= offset):
+                break
+            if by_number:
+                cursor = last
+            offset = nxt
+        self._finished_store = store
+
+    def _quick_read(self) -> None:
+        assert self.index is not None and self.page_lids is not None
+        index, page_lids, base = self.index, self.page_lids, record_store()
+        self.state["phase"] = "reading photo list"
+        paths: dict[int, str] = {}
+        start = 0
+        while True:
+            step = self._retry(lambda s=start: index(s))
+            for lid, path in step.get("rows") or []:
+                paths[int(lid)] = path
+            self.state.update(read=int(step["next_start"]), total=int(step["total"]))
+            if step.get("done") or int(step["next_start"]) <= start:
+                break
+            start = int(step["next_start"])
+        # photos whose stars, keywords or edits decide whether a JPEG may go are read again
+        wanted: set[str] = set()
+        for kind in PAIR_KINDS:
+            for f in ((load_result() or {}).get("findings") or {}).get(kind) or []:
+                wanted.update(i for i in (f.get("id"), (f.get("raw") or {}).get("id")) if i)
+        known: set[int] = set()
+        again: set[int] = set()
+        for rec in base.read():
+            lid = rec.get("lid")
+            if lid is None:
+                continue
+            known.add(lid)
+            if rec.get("id") in wanted and lid in paths:
+                again.add(lid)
+        new = [lid for lid in paths if lid not in known]
+        todo = sorted(again | set(new))
+        self.changes = {"new": len(new), "removed": len(known - paths.keys()), "read_again": len(again), "moved": 0}
+        self.state.update(phase="reading changed photos", read=0, total=len(todo), **self.changes)
+        fetched: dict[int, dict[str, Any]] = {}
+        for at in range(0, len(todo), PAGE):
+            page = self._retry(lambda part=todo[at:at + PAGE]: page_lids(part))
+            self.unsupported.update(page.get("unsupported") or [])
+            for rec in page.get("photos") or []:
+                if rec.get("lid") is not None:
+                    fetched[int(rec["lid"])] = rec
+            self.state["read"] = min(at + PAGE, len(todo))
+        self.state.update(phase="analysing", read=0, total=len(paths))
+        out = RecordStore(config_dir() / "audit" / "quick")
+        out.reset()
+        buffer: list[dict[str, Any]] = []
+
+        def keep(rec: dict[str, Any]) -> None:
+            if self._add(rec):
+                buffer.append(rec)
+                self.state["read"] += 1
+            if len(buffer) >= 5000:
+                out.append(buffer)
+                buffer.clear()
+
+        for rec in base.read():
+            self._check()
+            lid = rec.get("lid")
+            if lid not in paths:
+                continue  # no longer in the catalog
+            if lid in fetched:
+                rec = fetched.pop(lid)
+            elif paths[lid] and paths[lid] != rec.get("path"):
+                rec = {k: v for k, v in rec.items() if k != "_fs"}  # moved or renamed: look at the file again
+                rec["path"] = paths[lid]
+                self.changes["moved"] += 1
+            keep(rec)
+        for rec in list(fetched.values()):
+            keep(rec)
+        out.append(buffer)
+        self.state.update(moved=self.changes["moved"])
+        self._finished_store = out
+
     def _work(self) -> None:
         try:
-            if self.scan:
-                self._scan_year()
-            offset = 0
-            while True:
-                self._check()
-                page = self._fetch(offset)
-                self.unsupported.update(page.get("unsupported") or [])
-                for rec in page.get("photos") or []:
-                    self.analysis.add(rec)
-                self.state["total"] = int(page["total"])
-                nxt = int(page["next_offset"])
-                self.state["read"] = nxt
-                if nxt <= offset or nxt >= int(page["total"]):
-                    break
-                offset = nxt
+            if self.quick:
+                self._quick_read()
+            else:
+                if self.scan:
+                    self._scan_year()
+                self._read_catalog()
             self._check()
             self.state["phase"] = "checking duplicate candidates"
 
@@ -908,14 +1191,24 @@ class Job:
             finished = time.time()
             result = {
                 "finished_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(finished)),
-                "seconds": round(finished - self.state["started"]),
+                "seconds": round(self.before + finished - self.state["started"]),
                 "year": self.state["year"], "check_files": self.state["check_files"],
                 "unsupported_keys": sorted(self.unsupported),
                 "summary": self.analysis.summary(), "findings": self.analysis.findings,
             }
+            if self.quick:
+                result["quick"] = True
+                result["based_on"] = (record_store().meta() or {}).get("full_run")
+                result["changes"] = self.changes
             save_result(result)
             if not result["year"]:  # a one-year run must not replace the snapshot of the whole catalog
                 save_snapshot(self.analysis.rows, {"finished_at": result["finished_at"], "year": None})
+                if self._finished_store is not None:  # the records become the base of the next quick check
+                    self._finished_store.append(
+                        [], finished_at=result["finished_at"], check_files=result["check_files"],
+                        lids=self._all_lids, count=len(self._seen), unsupported=result["unsupported_keys"],
+                        full_run=result.get("based_on") or result["finished_at"])
+                    self._finished_store.move_to(record_store().folder)
             self.analysis.rows = []
             self.state.update(status="done", phase="done", seconds=result["seconds"])
         except Cancelled:
@@ -935,10 +1228,12 @@ class Job:
             total, done = self.state.get("total_photos"), self.state.get("scanned") or 0
         else:
             total, done = self.state.get("total"), self.state.get("read") or 0
-        if total and done and phase in ("reading catalog", "scanning catalog by capture year"):
+        if total and done and phase in ("reading catalog", "scanning catalog by capture year",
+                                        "reading photo list", "reading changed photos", "analysing"):
             out["percent"] = round(100 * done / total, 1)
-            if phase == "reading catalog":
-                out["eta_seconds"] = round(elapsed * (total - done) / done)
+            since = done - int(self.state.get("resumed_from") or 0)  # read since this start, not before a restart
+            if phase == "reading catalog" and since > 0:
+                out["eta_seconds"] = round(elapsed * (total - done) / since)
         return out
 
 
@@ -947,13 +1242,13 @@ _job: Job | None = None
 
 
 def start(fetch: Callable[[int, int, bool], dict[str, Any]], year: int | None, check_files: bool,
-          scan: Callable[[int, int], dict[str, Any]] | None = None) -> tuple[bool, Job]:
-    """Start a run unless one is running. Returns (started, job)."""
+          scan: Callable[[int, int], dict[str, Any]] | None = None, **more: Any) -> tuple[bool, Job]:
+    """Start a run unless one is running. Returns (started, job). more: see Job (page_after, quick, ...)."""
     global _job
     with _lock:
         if _job is not None and _job.state["status"] == "running":
             return False, _job
-        _job = Job(fetch, year, check_files, scan).start()
+        _job = Job(fetch, year, check_files, scan, **more).start()
         return True, _job
 
 
