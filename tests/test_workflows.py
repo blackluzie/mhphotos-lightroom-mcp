@@ -273,3 +273,29 @@ async def test_rotate_photos_is_a_gated_write(monkeypatch):
     assert (await server.get_photo_metadata("p2"))["rotation"] == 180
     await server.rotate_photos(["p2"], 180, confirm=True)  # turning back
     assert (await server.get_photo_metadata("p2"))["rotation"] == 0
+
+
+async def test_date_index_is_built_behind_the_tool_call(monkeypatch):
+    import threading
+
+    gate, calls = threading.Event(), []
+
+    class Slow(MockAdapter):
+        def photos_by_date(self, captured_from, captured_to, offset, limit, refresh=False):
+            calls.append((captured_from, refresh))
+            gate.wait(5)
+            return super().photos_by_date(captured_from, captured_to, offset, limit, refresh)
+
+    server.set_adapter(Slow())
+    monkeypatch.setattr(server, "RANGE_WAIT", 0.2)
+    first = await server.photos_by_date("2026-01-01", "2026-12-31", refresh=True)
+    assert first["code"] == "index_building"
+    other = await server.photos_by_date("2025-01-01", "2025-12-31")  # must not start a second question
+    assert other["code"] == "index_building" and len(calls) == 1
+    gate.set()
+    monkeypatch.setattr(server, "RANGE_WAIT", 5.0)
+    res = await server.photos_by_date("2026-01-01", "2026-12-31", refresh=True)
+    assert res["counts"]["in_range"] == 3
+    assert calls == [("2026-01-01", True)], "the answer that was being built is used, not asked for again"
+    await server.photos_by_date("2026-01-01", "2026-12-31")
+    assert len(calls) == 2, "a later call asks Lightroom again"

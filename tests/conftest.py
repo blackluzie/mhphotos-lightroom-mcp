@@ -11,6 +11,7 @@ def anyio_backend():
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_usage_run", None)  # no album answer kept from another test
+    monkeypatch.setattr(server, "_range_run", None)
     monkeypatch.delenv("MHPHOTOS_ALLOW_WRITES", raising=False)
     monkeypatch.delenv("MHPHOTOS_EXPORT_DIR", raising=False)
     monkeypatch.delenv("MHPHOTOS_ADMIN_TOKEN", raising=False)

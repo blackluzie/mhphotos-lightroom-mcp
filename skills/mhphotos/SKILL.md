@@ -199,6 +199,10 @@ Mit Jahr im Aufruf `year=<Jahr>` mitgeben, wo das Werkzeug es kennt (`cleanup_pl
    (ganzer Katalog rund 4 Stunden, Lightroom offen lassen; der Mac bleibt von selbst wach) und nach dem Ende weitermachen.
    Nach einer Aufräumrunde reicht `catalog_audit_start(quick=true)` (Minuten): sieht entfernte, verschobene und neue
    Fotos, aber keine geänderten Sterne oder Stichwörter an anderen Fotos.
+   Nach einem Update des Servers mit geänderten Regeln: `catalog_audit_start(reanalyse=true)` rechnet das letzte
+   Ergebnis aus den gespeicherten Datensätzen neu, ohne Lightroom zu fragen.
+   Antwortet ein Datums-Werkzeug mit `code: "index_building"`, baut Lightroom gerade seinen Index: eine Minute
+   warten und denselben Aufruf wiederholen.
 2. **Fahrplan:** `cleanup_plan()` zeigen: Schritte in Reihenfolge mit Anzahl und GB, `warnings` wörtlich weitergeben
    (z. B. RAW-Dateien, die nicht angesehen werden konnten: dann zuerst das NAS einschalten und neu prüfen).
    Wirkt die Zahl der JPEG+RAW-Paare zu klein: `catalog_audit_overview` → `pairs` nennt, woran Paare scheitern.

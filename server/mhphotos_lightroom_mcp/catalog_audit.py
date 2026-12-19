@@ -850,6 +850,15 @@ def quick_blocker() -> str | None:
     return None
 
 
+def reanalyse_blocker() -> str | None:
+    """Why the last run cannot be analysed again from its records, None when it can."""
+    meta = record_store().meta()
+    if not meta or not meta.get("finished_at"):
+        return ("No records of a finished check of the whole catalog are kept yet (they are since plug-in "
+                "0.1.33): run catalog_audit_start() once.")
+    return None
+
+
 def load_result() -> dict[str, Any] | None:
     try:
         return json.loads(result_path().read_text(encoding="utf-8"))
@@ -972,17 +981,18 @@ class Job:
                  page_after: Callable[[int, int, bool], dict[str, Any]] | None = None,
                  page_lids: Callable[[list[int]], dict[str, Any]] | None = None,
                  index: Callable[[int], dict[str, Any]] | None = None,
-                 restart: bool = False, quick: bool = False) -> None:
+                 restart: bool = False, quick: bool = False, reanalyse: bool = False) -> None:
         self.fetch = fetch
+        self.reanalyse = reanalyse and not year
         self.scan = scan if year else None
         self.page_after, self.page_lids, self.index = page_after, page_lids, index
-        self.quick = quick and not year
-        self.partial = None if year or self.quick else partial_store()
+        self.quick = quick and not year and not self.reanalyse
+        self.partial = None if year or self.quick or self.reanalyse else partial_store()
         self.resume = None
         if self.partial is not None and not restart and page_after is not None:
             self.resume = resumable()
-        base = (record_store().meta() or {}) if self.quick else (self.resume or {})
-        if self.quick or self.resume:
+        base = (record_store().meta() or {}) if self.quick or self.reanalyse else (self.resume or {})
+        if self.quick or self.resume or self.reanalyse:
             check_files = bool(base.get("check_files"))  # as in the run this one builds on
         self.analysis = Analysis(year, check_files)
         self.state: dict[str, Any] = {"status": "running", "phase": "reading catalog", "year": year,
@@ -990,10 +1000,12 @@ class Job:
                                       "read": 0}
         if self.quick:
             self.state["quick"] = True
+        if self.reanalyse:
+            self.state.update(reanalyse=True, phase="analysing", total=base.get("count"))
         if self.resume:
             done = int(self.resume.get("read") or 0)
             self.state.update(read=done, total=self.resume.get("total"), resumed_from=done)
-        self.unsupported: set[str] = set(base.get("unsupported") or []) if self.resume else set()
+        self.unsupported: set[str] = set(base.get("unsupported") or []) if self.resume or self.reanalyse else set()
         self.before = float((self.resume or {}).get("elapsed") or 0)  # seconds of the part before a restart
         self.changes: dict[str, int] = {}
         self._seen: set[str] = set()
@@ -1175,9 +1187,19 @@ class Job:
         self.state.update(moved=self.changes["moved"])
         self._finished_store = out
 
+    def _reanalyse(self) -> None:
+        """No Lightroom call: the records of the last run, through the rules as they are now."""
+        for n, rec in enumerate(record_store().read(), 1):
+            if n % 2000 == 0:
+                self._check()
+            self._add(rec)
+            self.state["read"] = n
+
     def _work(self) -> None:
         try:
-            if self.quick:
+            if self.reanalyse:
+                self._reanalyse()
+            elif self.quick:
                 self._quick_read()
             else:
                 if self.scan:
@@ -1203,6 +1225,10 @@ class Job:
                 result["quick"] = True
                 result["based_on"] = (record_store().meta() or {}).get("full_run")
                 result["changes"] = self.changes
+            if self.reanalyse:
+                meta = record_store().meta() or {}
+                result["reanalysed"] = True
+                result["based_on"] = meta.get("finished_at")  # how old the catalog data is
             save_result(result)
             if not result["year"]:  # a one-year run must not replace the snapshot of the whole catalog
                 save_snapshot(self.analysis.rows, {"finished_at": result["finished_at"], "year": None})
