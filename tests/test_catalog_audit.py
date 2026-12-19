@@ -767,3 +767,17 @@ def test_fingerprints_are_kept_between_runs(tmp_path, monkeypatch):
     (tmp_path / "b.dng").write_bytes(b"other bytes")  # same size, new change time: must be read again
     with pytest.raises(pytest.fail.Exception):
         run()
+
+
+def test_video_copy_in_a_date_folder_is_kept_over_the_one_without_date(tmp_path):
+    loose, sorted_ = tmp_path / "ohne Datum" / "IMG_1.mov", tmp_path / "2010-2019" / "2016" / "2016-12" / "IMG_1.mov"
+    for p in (loose, sorted_):
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"clip" * 1000)
+    an = ca.Analysis(today="2026-11-03")
+    an.add(rec("loose", str(loose), t=None, size=4000, fmt="VIDEO"))
+    an.add(rec("sorted", str(sorted_), t=None, size=4000, fmt="VIDEO"))
+    an.finish_duplicates()
+    [group] = an.findings["duplicates"]
+    assert group["keep"]["id"] == "sorted"
+    assert [r["id"] for r in group["remove"]] == ["loose"]

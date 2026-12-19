@@ -647,7 +647,10 @@ class Analysis:
 
     @staticmethod
     def _group(items: list[dict[str, Any]], verified: bool) -> dict[str, Any]:
-        ranked = sorted(items, key=lambda i: (-i["score"], len(i["path"]), i["path"]))
+        # With equal work in them, the copy in a date folder stays: a video has no capture date, so its copy
+        # under "ohne Datum" must not win over the one somebody already sorted into a year.
+        ranked = sorted(items, key=lambda i: (-i["score"], folder_dates(i["path"])[0] is None,
+                                              len(i["path"]), i["path"]))
 
         def brief(i: dict[str, Any]) -> dict[str, Any]:
             return {"id": i["id"], "file": PurePosixPath(i["path"]).name, "folder": short_folder(i["path"]),
