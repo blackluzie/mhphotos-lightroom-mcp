@@ -23,6 +23,7 @@ from datetime import date
 from pathlib import PurePosixPath
 from typing import Any
 
+from . import keep_awake
 from .bridge import config_dir
 
 PAGE = 1000
@@ -675,6 +676,11 @@ class Job:
         self.state["phase"] = "reading catalog"
 
     def _run(self) -> None:
+        with keep_awake.awake() as held:  # a run takes hours: no idle sleep meanwhile
+            self.state["keep_awake"] = held
+            self._work()
+
+    def _work(self) -> None:
         try:
             if self.scan:
                 self._scan_year()

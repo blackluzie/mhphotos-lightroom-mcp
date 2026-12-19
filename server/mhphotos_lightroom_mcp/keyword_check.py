@@ -18,6 +18,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from . import keep_awake
 from .bridge import config_dir
 
 PAGE = 500
@@ -148,6 +149,11 @@ class Job:
         return self
 
     def _run(self) -> None:
+        with keep_awake.awake() as held:  # a run takes hours: no idle sleep meanwhile
+            self.state["keep_awake"] = held
+            self._work()
+
+    def _work(self) -> None:
         try:
             keywords: list[dict[str, Any]] = []
             offset = 0

@@ -66,3 +66,12 @@ not sent by accident.
 - Plugin shows "unreachable": the MCP server is not running yet (it starts with your MCP client).
 - Plugin shows "unauthorized": the server restarted with a new token; the plugin re-reads it within seconds.
 - Everything is logged locally in `~/.mhphotos-lightroom-mcp/audit.log`; ask Claude for `list_changes`.
+
+## Lange Läufe: Mac bleibt wach
+
+Während einer Katalog-Prüfung (`catalog_audit_start`) und der Stichwort-Prüfung startet der Dienst selbst
+`caffeinate -di` und beendet es am Ende wieder; `catalog_audit_status` zeigt `keep_awake: true`. Von Hand muss dafür
+nichts gestartet werden. Abschalten: `MHPHOTOS_KEEP_AWAKE=0`. Drosselt macOS Lightroom im Hintergrund trotzdem
+(App Nap), hilft einmalig
+`defaults write "$(osascript -e 'id of app "Adobe Lightroom Classic"')" NSAppSleepDisabled -bool YES` und ein Neustart
+von Lightroom.
