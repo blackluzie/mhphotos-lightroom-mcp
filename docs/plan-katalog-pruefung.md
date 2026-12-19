@@ -187,3 +187,18 @@ Jahre aus anderen Jahrzehnten, dazu Jahres-Ordner auf oberster Ebene, `ohne Datu
 - Lightroom hat in der Sammlung „Kreuzfahrt 2026“ schon automatische Stichwörter: `Person` (210 von 843) und `Gesicht` (164). Sie helfen beim
   Vorsortieren, ersetzen die Sichtprüfung aber nicht.
 - Sammlungen für die Handy-Synchronisierung brauchen den Haken „Mit Lightroom synchronisieren“ von Hand (das SDK kann ihn nicht setzen).
+
+## JPEG neben RAW sicher entfernen (Stand 2026-12-19, Plugin 0.1.31)
+
+Ziel: Bei RAW+JPEG-Paaren bleibt nur das RAW. Ein JPEG kommt erst in „JPEG neben RAW – entfernen“, wenn nichts mehr an ihm hängt.
+
+- `jpeg_has` im Ergebnis nennt, was das JPEG hat und das RAW nicht: Sterne, Markierung, Stichwörter, Farbmarkierung,
+  Bearbeitung, virtuelle Kopien, Sammlung, veröffentlicht. Fehlt die RAW-Datei auf dem NAS (`raw_missing`), bleibt das JPEG immer.
+- `jpeg_raw_transfer` überträgt Sterne, Markierung, Farbe, Stichwörter, Titel und Bildunterschrift aufs RAW und legt das RAW
+  in die Alben des JPEG. Am RAW wird nichts gesenkt oder überschrieben. Bearbeitung, virtuelle Kopien und Veröffentlichtes
+  lassen sich nicht übertragen: diese JPEGs bleiben in „erst prüfen“.
+- `catalog_audit_collections(kind="jpeg_with_raw")` fragt vor dem Anlegen in Lightroom nach Alben und Veröffentlichungsdiensten.
+  Die Sätze „Prüfen“, „Archiv-Kandidaten“ und „Vorsortieren“ zählen nicht, intelligente Sammlungen auch nicht.
+- Gelöscht wird weiter von Hand in Lightroom: Sammlung „entfernen“ öffnen, alles markieren, Cmd+Alt+Shift+Entf.
+- Am echten Katalog noch zu prüfen: Dauer der ersten Alben-Abfrage, ob `getPublishServices` die Dienste liefert, und ob
+  `lastEditTime` bei unbearbeiteten Fotos leer ist (sonst gilt jedes Foto als bearbeitet und „Bearbeitung“ sagt nichts aus).

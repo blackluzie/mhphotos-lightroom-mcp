@@ -509,6 +509,26 @@ class BridgeAdapter:
     def create_review_collections(self, root, groups):
         return self._call("create_review_collections", {"root": root, "groups": groups}, timeout=600.0)
 
+    def pair_usage(self, photo_ids, ignore_sets, refresh=False):
+        # the first call walks every collection of the catalog once (the plug-in keeps the result for 2 minutes)
+        return self._call("pair_usage", {"photo_ids": photo_ids, "ignore_sets": ignore_sets, "refresh": refresh},
+                          timeout=300.0)
+
+    def transfer_pair_metadata(self, pairs, collections, ignore_sets, dry_run):
+        out: list[dict[str, Any]] = []
+        for n, chunk in enumerate(_chunks(pairs, self.write_chunk)):
+            try:
+                res = self._call("transfer_pair_metadata", {
+                    "pairs": chunk, "collections": collections, "ignore_sets": ignore_sets, "dry_run": dry_run,
+                    "refresh": n == 0}, timeout=120.0)
+            except (BridgeError, BridgeUnavailable) as exc:
+                if not out or dry_run:
+                    raise
+                raise type(exc)(f"{exc} (the first {len(out)} of {len(pairs)} pairs were already done; "
+                                "the rest is unchanged)") from None
+            out.extend(res.get("pairs") or [])
+        return {"pairs": out, "dry_run": dry_run}
+
     def keyword_tree(self, offset, limit, counts=False):
         # counting the photos of every keyword can take a while on a big catalog
         return self._call("keyword_tree", {"offset": offset, "limit": limit, "counts": counts}, timeout=300.0)

@@ -1374,8 +1374,9 @@ async def catalog_audit_results(
     keep = the copy with the most work in it, remove = the others), possible_duplicates (same
     shot and similar file name but different bytes; look at them with get_contact_sheet first),
     non_photo (screenshots, messenger pictures, downloads; reasons lists the signs), jpeg_with_raw
-    (the camera's JPEG next to its RAW; check=true with check_reason when the JPEG holds more work than
-    the RAW (stars, keywords, edits) or the RAW's file is missing, so the JPEG is the only copy),
+    (the camera's JPEG next to its RAW; check=true with check_reason when the JPEG holds something the RAW
+    lacks (jpeg_has: rating, flag, keywords, label, edits, copies, collections, published) or the RAW's
+    file is missing (raw_missing), so the JPEG is the only copy; see jpeg_raw_transfer),
     reimported_export (a JPEG export of a RAW that came back into the catalog; same check flag).
     year filters by capture year (wrong_folder: the target year); level filters wrong_folder.
     """
@@ -1400,6 +1401,149 @@ async def catalog_audit_results(
     return out
 
 
+# Sets this server fills with photos to look at or remove; being in one of them is no reason to keep a JPEG.
+PAIR_IGNORE_SETS = [catalog_audit.ROOT_SET, "Archiv-Kandidaten", presort.ROOT_SET]
+PAIR_USAGE_CHUNK = 1000
+PAIR_KINDS = ("jpeg_with_raw", "reimported_export")
+
+
+async def _pair_usage_check(saved: dict[str, Any], kinds: tuple[str, ...] = PAIR_KINDS) -> dict[str, Any]:
+    """Ask Lightroom which JPEGs of the pair findings sit in an album or are published, and note it in the saved
+    result: such a JPEG moves to "erst prüfen" (jpeg_has gets collections / published). Read-only in Lightroom.
+
+    Returns {"checked", "in_album", "published"} or {"skipped": reason} when the plug-in cannot answer.
+    """
+    by_id = {f["id"]: f for k in kinds for f in saved["findings"].get(k) or []}
+    if not by_id:
+        return {"checked": 0, "in_album": 0, "published": 0}
+    # the RAWs are asked too: an album that already holds the RAW is no reason to keep the JPEG
+    raw_of = {pid: (f.get("raw") or {}).get("id") for pid, f in by_id.items()}
+    ids = list(dict.fromkeys([*by_id, *(r for r in raw_of.values() if r)]))
+    usage: dict[str, Any] = {}
+    for n, start in enumerate(range(0, len(ids), PAIR_USAGE_CHUNK)):
+        res = await _run(_adapter.pair_usage, ids[start:start + PAIR_USAGE_CHUNK], PAIR_IGNORE_SETS, n == 0)
+        if _is_error(res):
+            return {"skipped": res["error"],
+                    "hint": "Albums and published photos were not checked (needs plug-in 0.1.31 and a connected "
+                            "Lightroom). Reload the plug-in and try again before removing JPEGs."}
+        if isinstance(res.get("usage"), dict):
+            usage.update(res["usage"])
+    in_album = published = 0
+    for pid, f in by_id.items():
+        use = usage.get(pid) or {}
+        with_raw = set((usage.get(raw_of[pid] or "") or {}).get("collections") or [])
+        albums = [c for c in use.get("collections") or [] if c not in with_raw][:5]
+        online = list(use.get("published") or [])[:5]
+        f.pop("in_collections", None)
+        f.pop("published_in", None)
+        if albums:
+            f["in_collections"] = albums
+            in_album += 1
+        if online:
+            f["published_in"] = online
+            published += 1
+        old_format = f.get("check") and "jpeg_has" not in f and not f.get("raw_missing")
+        if old_format and not (albums or online):
+            continue  # a result from before 0.1.31 does not say why it needs a look: leave it as it is
+        has = [k for k in f.get("jpeg_has") or [] if k not in ("collections", "published")]
+        f["jpeg_has"] = has + (["collections"] if albums else []) + (["published"] if online else [])
+        if old_format:
+            f["check_reason"] = catalog_audit.pair_reason(f["jpeg_has"])
+        else:
+            catalog_audit.set_pair_check(f)
+    await anyio.to_thread.run_sync(_save_pair_findings, saved)
+    return {"checked": len(by_id), "in_album": in_album, "published": published}
+
+
+def _save_pair_findings(saved: dict[str, Any]) -> None:
+    counts = (saved.setdefault("summary", {})).setdefault("counts", {})
+    counts.update(catalog_audit.pair_counts(saved["findings"]))
+    catalog_audit._write_json(catalog_audit.result_path(), saved)
+
+
+def _transfer_line(pair: dict[str, Any], files: dict[str, str]) -> dict[str, Any]:
+    out: dict[str, Any] = {"jpeg": files.get(pair["from"], pair["from"]), "raw_id": pair["to"]}
+    for key in ("rating", "flag", "label", "keywords", "collections", "published"):
+        if pair.get(key):
+            out[key] = pair[key]
+    for key in ("title", "caption"):
+        if pair.get(key):
+            out[key] = True
+    return out
+
+
+@mcp.tool()
+async def jpeg_raw_transfer(
+    year: int | None = None, limit: int = 50, collections: bool = True, confirm: bool = False,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Carry what a JPEG holds over to the RAW next to it, so the JPEG can go: stars, pick flag, colour label,
+    keywords, title and caption, and (collections=true) the JPEG's albums get the RAW as well.
+
+    Works on the jpeg_with_raw findings of the last catalog check whose JPEG holds more than its RAW
+    (check=true, jpeg_has). Nothing on the RAW is lowered or overwritten: stars only go up; label, flag, title
+    and caption are only set where the RAW has none. Edits, virtual copies and publishing cannot be carried
+    over: such JPEGs stay in "erst prüfen". Afterwards a pair with nothing left on the JPEG's side counts as
+    safe, and catalog_audit_collections(kind="jpeg_with_raw") puts its JPEG into "entfernen". limit: pairs per
+    call (max 100); call again until remaining is 0. year: capture year. Dry run unless confirm=true; needs
+    operator opt-in. Not undoable here (the change log keeps the RAW's values from before).
+    """
+    if not permissions.writes_enabled():
+        return {"error": permissions.writes_disabled_message(), "code": "disabled"}
+    saved = catalog_audit.load_result()
+    if not saved:
+        return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
+    usage = await _pair_usage_check(saved, ("jpeg_with_raw",))
+    if "skipped" in usage:
+        return {"error": usage["skipped"], "hint": usage["hint"], "code": "plugin_error"}
+    wanted = set(catalog_audit.TRANSFERABLE) - (set() if collections else {"collections"})
+    found = [f for f in saved["findings"].get("jpeg_with_raw") or []
+             if f.get("raw") and not f.get("raw_missing") and set(f.get("jpeg_has") or []) & wanted
+             and (year is None or str(f.get("captured") or "")[:4] == str(year))]
+    batch = found[: max(1, min(limit, 100))]
+    if not batch:
+        return {"nothing_to_do": True, "candidates": 0, "albums_checked": usage}
+    files = {f["id"]: f["file"] for f in batch}
+    pairs = [{"from": f["id"], "to": f["raw"]["id"]} for f in batch]
+    plan = await _run(_adapter.transfer_pair_metadata, pairs, collections, PAIR_IGNORE_SETS, True)
+    if _is_error(plan):
+        return {**plan, "hint": "A photo of the last check may be gone: run catalog_audit_start again."}
+    planned = [p for p in plan["pairs"] if p.get("changed")]
+    info = {"candidates": len(found), "this_call": len(batch), "pairs_with_changes": len(planned),
+            "changes": [_transfer_line(p, files) for p in planned[:10]]}
+    if not confirm:
+        return {"dry_run": True, **info, "hint": "Nothing was changed. Call again with confirm=true."}
+    approved, how = await gate.approve(
+        ctx, f"Sterne, Markierung, Stichwörter und Alben von {len(batch)} JPEGs auf ihre RAWs übertragen")
+    if not approved:
+        return gate.refusal(how)
+    done = await _run(_adapter.transfer_pair_metadata, pairs, collections, PAIR_IGNORE_SETS, False)
+    if _is_error(done):
+        return {**done, "note": "Stopped part-way; nothing was marked as transferred. Run it again."}
+    cleared = 0
+    left: dict[str, int] = {}
+    for f in batch:
+        f["jpeg_has"] = [k for k in f.get("jpeg_has") or [] if k not in wanted]
+        if collections:
+            f.pop("in_collections", None)
+        f["transferred"] = True
+        catalog_audit.set_pair_check(f)
+        cleared += not f.get("check")
+        for key in f.get("jpeg_has") or []:
+            label = catalog_audit.PAIR_LABELS.get(key, key)
+            left[label] = left.get(label, 0) + 1
+    await anyio.to_thread.run_sync(_save_pair_findings, saved)
+    changed = [p for p in done["pairs"] if p.get("changed")]
+    result = {"pairs": len(batch), "raws_changed": len(changed), "now_removable": cleared,
+              "still_to_check": len(batch) - cleared}
+    change_id = audit.record(
+        "jpeg_raw_transfer", [p["to"] for p in changed], {"year": year, "collections": collections},
+        before={p["to"]: p.get("before") or {} for p in changed}, approved_by=how, result=result)
+    return {"applied": True, "change_id": change_id, **result, "still_to_check_because": left,
+            "remaining": len(found) - len(batch),
+            "next": "Call again while remaining > 0, then catalog_audit_collections(kind='jpeg_with_raw')."}
+
+
 @mcp.tool()
 async def catalog_audit_collections(
     kind: str, year: int | None = None, level: str | None = None, confirm: bool = False,
@@ -1413,7 +1557,9 @@ async def catalog_audit_collections(
     duplicates: "Prüfen › Duplikate › entfernen" and "behalten (Gegenstück)"; possible_duplicates
     and the other kinds get one collection each; jpeg_with_raw: "JPEG neben RAW – entfernen" and
     "– erst prüfen" (JPEGs with more work than their RAW, or whose RAW file is missing; reimported_export is
-    split the same way). Moves and deletes nothing: the Lightroom SDK
+    split the same way; before that Lightroom is asked which of these JPEGs sit in an album or are published,
+    and those go to "erst prüfen" too: albums_checked. jpeg_raw_transfer carries stars, keywords and albums
+    over to the RAW first, so fewer JPEGs need a look). Moves and deletes nothing: the Lightroom SDK
     cannot do either. Additive; running again adds to the same collections. year: only that
     capture year. level (wrong_folder only): year, month, day, decade or no_day, so each kind of
     mistake can be handled on its own. near_duplicates: "nahezu gleich – entfernen" / "– behalten".
@@ -1426,6 +1572,7 @@ async def catalog_audit_collections(
     saved = catalog_audit.load_result()
     if not saved:
         return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
+    usage = await _pair_usage_check(saved, (kind,)) if kind in PAIR_KINDS else None
     if year is not None and kind != "wrong_folder":
         saved = {**saved, "findings": {**saved["findings"], kind: [
             i for i in saved["findings"].get(kind, [])
@@ -1436,6 +1583,8 @@ async def catalog_audit_collections(
     plan = {"kind": kind, "checked_at": saved.get("finished_at"), "root": catalog_audit.ROOT_SET,
             "collections": len(groups), "photos": photos, "layout": mode,
             "first_collections": [f"{g['set']} › {g['name']} ({len(g['photo_ids'])})" for g in groups[:15]]}
+    if usage is not None:
+        plan["albums_checked"] = usage
     if not groups:
         return {**plan, "nothing_to_do": True}
     if not confirm:
@@ -4422,7 +4571,8 @@ TOOLSETS: dict[str, set[str]] = {
         "set_rating", "set_flag", "add_keywords", "set_color_label", "set_title_caption",
         "create_collection", "move_collection", "create_smart_collection", "create_keyword", "import_photo",
         "set_custom_metadata", "send_webhook", "add_to_collection", "remove_from_collection", "export_photos", "undo_last_change",
-        "catalog_audit_collections", "set_location", "rotate_photos", "write_name_dates_to_files",
+        "catalog_audit_collections", "jpeg_raw_transfer", "set_location", "rotate_photos",
+        "write_name_dates_to_files",
         "archive_candidates_collections", "presort_apply", "merge_keywords", "mark_online_in_lightroom",
         "spot_photos_collections", "fill_gps_gaps", "print_candidates_collections", "calendar_collections",
     },

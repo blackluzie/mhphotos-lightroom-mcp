@@ -205,6 +205,57 @@ def keep_score(rec: dict[str, Any], folder_ok: bool) -> int:
     )
 
 
+# What a JPEG can hold that its RAW lacks. The first four can be carried over to the RAW
+# (jpeg_raw_transfer), and so can album membership; edits, virtual copies and publishing cannot.
+PAIR_LABELS = {"rating": "Sterne", "flag": "Markierung", "keywords": "Stichwörter", "label": "Farbmarkierung",
+               "edits": "Bearbeitung", "copies": "virtuelle Kopien", "collections": "Sammlung",
+               "published": "veröffentlicht"}
+TRANSFERABLE = ("rating", "flag", "keywords", "label", "collections")
+RAW_MISSING = "RAW-Datei fehlt"
+
+
+def pair_work(rec: dict[str, Any]) -> dict[str, Any]:
+    """The work in one photo, part by part, to compare a JPEG with its RAW."""
+    return {"rating": int(rec.get("r") or 0), "flag": 1 if rec.get("pick") == 1 else 0,
+            "keywords": int(rec.get("kw") or 0), "label": 1 if rec.get("label") else 0,
+            "edits": 1 if rec.get("edited") else 0, "copies": 1 if rec.get("copies") else 0}
+
+
+def jpeg_extra(jpg: dict[str, Any], raw: dict[str, Any]) -> list[str]:
+    """The parts in which the JPEG holds more than the RAW (keys of PAIR_LABELS)."""
+    return [k for k, v in jpg.items() if v > raw.get(k, 0)]
+
+
+def pair_reason(has: list[str]) -> str:
+    return "JPEG hat mehr als das RAW: " + ", ".join(PAIR_LABELS.get(k, k) for k in has)
+
+
+def set_pair_check(entry: dict[str, Any]) -> None:
+    """check and check_reason of a JPEG+RAW finding from its raw_missing and jpeg_has fields."""
+    has = entry.get("jpeg_has") or []
+    if not has:
+        entry.pop("jpeg_has", None)
+    if entry.get("raw_missing"):
+        entry["check"], entry["check_reason"] = True, RAW_MISSING
+    elif has:
+        entry["check"], entry["check_reason"] = True, pair_reason(has)
+    else:
+        entry.pop("check", None)
+        entry.pop("check_reason", None)
+
+
+def pair_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    pairs = [f for k in ("jpeg_with_raw", "reimported_export") for f in findings.get(k) or []]
+    return {
+        "jpeg_with_raw_to_check": sum(1 for f in findings.get("jpeg_with_raw") or [] if f.get("check")),
+        "reimported_export_to_check": sum(1 for f in findings.get("reimported_export") or [] if f.get("check")),
+        "raw_file_missing": sum(1 for f in pairs if f.get("check_reason") == RAW_MISSING),
+        "jpeg_with_raw_transferable": sum(
+            1 for f in findings.get("jpeg_with_raw") or []
+            if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)),
+    }
+
+
 def duplicate_key(rec: dict[str, Any]) -> tuple | None:
     """Same moment, camera, pixel size and file type. RAW+JPEG pairs differ in type."""
     if rec.get("vc"):
@@ -338,7 +389,7 @@ class Analysis:
             self._moments[(rec["t"], rec.get("cam") or "", rec.get("serial") or "")].append({
                 "id": rec["id"], "path": rec.get("path") or "", "raw": fmt in RAW_FORMATS,
                 "edge": max(rec.get("w") or 0, rec.get("h") or 0), "work": keep_score(rec, False),
-                "size": rec.get("size")})
+                "parts": pair_work(rec), "size": rec.get("size")})
         if key := duplicate_key(rec):
             self._dupes[key].append({
                 "id": rec["id"], "path": rec.get("path") or "", "size": rec.get("size"), "t": rec.get("t"),
@@ -355,8 +406,9 @@ class Analysis:
         A JPEG belongs to a RAW of the same second and camera with the same file name. In the RAW's
         folder at (nearly) full size it is the camera's JPEG; elsewhere or clearly smaller it is an
         export that came back into the catalog. A JPEG is marked check=True (with check_reason) instead of
-        being offered for removal when it holds more work than its RAW (stars, keywords, edits, virtual
-        copies) or when the RAW's file is gone, because then the JPEG is the only copy of the picture.
+        being offered for removal when it holds something its RAW lacks (jpeg_has: more stars, a pick
+        flag, more keywords, a colour label, edits, virtual copies) or when the RAW's file is gone
+        (raw_missing), because then the JPEG is the only copy of the picture.
         """
         folders: dict[str, bool] = {}
         for (taken, _cam, _serial), items in self._moments.items():
@@ -380,9 +432,9 @@ class Analysis:
                 state = raw_file_state(raw["path"], folders)
                 self.raw_unverified += state == "unknown"
                 if state == "missing":
-                    entry["check"], entry["check_reason"] = True, "RAW-Datei fehlt"
-                elif jpg["work"] > raw["work"]:
-                    entry["check"], entry["check_reason"] = True, "JPEG hat mehr Arbeit als das RAW"
+                    entry["raw_missing"] = True
+                entry["jpeg_has"] = jpeg_extra(jpg["parts"], raw["parts"])
+                set_pair_check(entry)
                 self.findings[kind].append(entry)
         self._moments.clear()
 
@@ -436,10 +488,7 @@ class Analysis:
         counts["duplicates_to_remove"] = sum(len(g["remove"]) for g in self.findings["duplicates"])
         counts["near_duplicates_to_remove"] = sum(len(g["remove"]) for g in self.findings["near_duplicates"])
         counts["date_in_name_folder_wrong"] = sum(1 for f in self.findings["date_in_name"] if not f.get("folder_fits"))
-        counts["jpeg_with_raw_to_check"] = sum(1 for f in self.findings["jpeg_with_raw"] if f.get("check"))
-        counts["reimported_export_to_check"] = sum(1 for f in self.findings["reimported_export"] if f.get("check"))
-        counts["raw_file_missing"] = sum(1 for k in ("jpeg_with_raw", "reimported_export")
-                                         for f in self.findings[k] if f.get("check_reason") == "RAW-Datei fehlt")
+        counts.update(pair_counts(self.findings))
         levels: dict[str, int] = defaultdict(int)
         by_year: dict[str, int] = defaultdict(int)
         for f in self.findings["wrong_folder"]:

@@ -120,6 +120,11 @@ class FakePlugin:
             return b.move_collection(a["collection_id"], a["parent"])
         if name == "add_to_collection":
             return b.add_to_collection(a["collection_id"], a["photo_ids"])
+        if name == "pair_usage":
+            return b.pair_usage(a["photo_ids"], a.get("ignore_sets") or [], a.get("refresh", False))
+        if name == "transfer_pair_metadata":
+            return b.transfer_pair_metadata(a["pairs"], a.get("collections", False), a.get("ignore_sets") or [],
+                                            a.get("dry_run", False))
         if name == "remove_from_collection":
             return b.remove_from_collection(a["collection_id"], a["photo_ids"])
         if name == "set_color_label":

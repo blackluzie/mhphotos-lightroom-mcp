@@ -151,6 +151,18 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
    (NAS offline or no access). Repeat the check with the NAS mounted before removing JPEGs. A JPEG whose RAW
    file is gone, or which holds more work than its RAW, lands in *JPEG neben RAW – erst prüfen*
    (`check_reason`), never in *entfernen*.
+7. JPEGs next to their RAW, in this order (plug-in 0.1.31):
+   - `catalog_audit_results(kind="jpeg_with_raw")`: `jpeg_has` names what the JPEG holds and the RAW lacks
+     (`rating`, `flag`, `keywords`, `label`, `edits`, `copies`, `collections`, `published`).
+   - `jpeg_raw_transfer(confirm=true)` carries stars, pick flag, colour label, keywords, title and caption over
+     to the RAW and puts the RAW into the JPEG's albums; nothing on the RAW is lowered or overwritten. 50 pairs
+     per call by default, repeat until `remaining` is 0. Edits, virtual copies and published photos cannot be
+     carried over and stay in *erst prüfen*.
+   - `catalog_audit_collections(kind="jpeg_with_raw", confirm=true)` first asks Lightroom which of the JPEGs sit
+     in an album without their RAW or are published (`albums_checked`); those go to *erst prüfen* as well.
+   - In Lightroom open *Prüfen › Duplikate › JPEG neben RAW – entfernen*, select all and use *Photo > Remove
+     Photos from Catalog and Disk* there (Cmd+Opt+Shift+Delete); plain Delete only takes them out of the
+     collection. A NAS usually has no trash.
 6. The summary of a finished check has `storage`: GB per capture year on the NAS and `freeable_gb` (duplicates,
    JPEGs next to their RAW, re-imported exports, non-photos), e.g. "removing these frees 380 GB".
 

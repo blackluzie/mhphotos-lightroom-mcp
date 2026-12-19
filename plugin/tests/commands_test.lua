@@ -680,4 +680,60 @@ p2.setRawMetadata = origSet
 eq(pcall(Commands.run, 'set_location', { photo_ids = { 'u2' }, latitude = 91, longitude = 0 }), false)
 eq(pcall(Commands.run, 'set_location', { photo_ids = { 'u2' } }), false)
 
+-- JPEG+RAW pairs (0.1.31): which photos sit in an album or are published, and what the RAW takes over
+local kwA = { localIdentifier = 1, getName = function() return 'Urlaub' end }
+local kwB = { localIdentifier = 2, getName = function() return 'Meer' end }
+local jpg = newPhoto('j1', 'IMG_9.JPG', 5, 1, {}, 0, 'Canon')
+local rawP = newPhoto('r1', 'IMG_9.CR3', 2, 0, {}, 0, 'Canon')
+local plain = newPhoto('j2', 'IMG_8.JPG', nil, 0, {}, 0, 'Canon')
+jpg.raw.keywords = { kwA, kwB }; rawP.raw.keywords = { kwA }
+jpg.raw.colorNameForLabel = 'red'; jpg.fmt.title = 'Strand'; rawP.fmt.caption = 'schon da'; jpg.fmt.caption = 'neu'
+photos[#photos + 1] = jpg; photos[#photos + 1] = rawP; photos[#photos + 1] = plain
+local function album(name, list, smart)
+  return { getName = function() return name end, getPhotos = function() return list end,
+    isSmartCollection = function() return smart == true end,
+    addPhotos = function(self, ps) for _, x in ipairs(ps) do list[#list + 1] = x end end }
+end
+local albumList, reviewList = { jpg }, { jpg, plain }
+local function holder(name, colls)
+  return { getName = function() return name end, getChildCollections = function() return colls end,
+    getChildCollectionSets = function() return {} end }
+end
+fakeCatalog.getChildCollections = function() return { album('Best of', albumList), album('Smart', { plain }, true) } end
+fakeCatalog.getChildCollectionSets = function() return { holder('Prüfen', { album('entfernen', reviewList) }) } end
+fakeCatalog.getPublishServices = function() return { holder('MHPhotos', { album('Inbox', { jpg }) }) } end
+local use = Commands.run('pair_usage', { photo_ids = { 'j1', 'j2', 'gone' }, ignore_sets = { 'Prüfen' }, refresh = true })
+eq(use.in_use, 1); eq(use.missing, 1); eq(use.usage.j2, nil, 'smart collections and review sets do not count')
+eq(use.usage.j1.collections[1], 'Best of'); eq(use.usage.j1.published[1], 'MHPhotos/Inbox')
+eq(pcall(Commands.run, 'pair_usage', { photo_ids = {} }), false)
+-- a catalog without publish services still answers
+fakeCatalog.getPublishServices = function() error('no publish services') end
+local use2 = Commands.run('pair_usage', { photo_ids = { 'j1' }, refresh = true })
+assert(use2.published_error:find('no publish')); eq(#use2.usage.j1.collections, 2, 'without ignore_sets the review set counts')
+fakeCatalog.getPublishServices = function() return {} end
+
+writes = 0
+local dry = Commands.run('transfer_pair_metadata', { pairs = { { from = 'j1', to = 'r1' } }, collections = true,
+  ignore_sets = { 'Prüfen' }, dry_run = true }).pairs[1]
+eq(writes, 0, 'a dry run writes nothing'); eq(dry.rating, 5); eq(dry.before.rating, 2); eq(dry.flag, 'picked')
+eq(dry.label, 'red'); eq(dry.title, 'Strand'); eq(dry.caption, nil, 'the RAW keeps its own caption')
+eq(#dry.keywords, 1); eq(dry.keywords[1], 'Meer'); eq(dry.collections[1], 'Best of'); eq(dry.changed, true)
+eq(rawP.raw.rating, 2)
+local done = Commands.run('transfer_pair_metadata', { pairs = { { from = 'j1', to = 'r1' } }, collections = true,
+  ignore_sets = { 'Prüfen' } }).pairs[1]
+eq(writes, 1); eq(done.changed, true); eq(rawP.raw.rating, 5); eq(rawP.raw.pickStatus, 1)
+eq(rawP.raw.colorNameForLabel, 'red'); eq(rawP.fmt.title, 'Strand'); eq(rawP.fmt.caption, 'schon da')
+eq(#rawP.raw.keywords, 2); eq(albumList[2], rawP, 'the RAW joined the JPEG album'); eq(#reviewList, 2)
+-- a second run finds nothing left to do and does not open a write
+local again = Commands.run('transfer_pair_metadata', { pairs = { { from = 'j1', to = 'r1' } }, collections = true,
+  ignore_sets = { 'Prüfen' } }).pairs[1]
+eq(writes, 1); eq(again.changed, false)
+-- the RAW's stars are never lowered
+rawP.raw.rating = 5; jpg.raw.rating = 3
+eq(Commands.run('transfer_pair_metadata', { pairs = { { from = 'j1', to = 'r1' } } }).pairs[1].rating, nil)
+eq(rawP.raw.rating, 5)
+eq(pcall(Commands.run, 'transfer_pair_metadata', { pairs = { { from = 'j1', to = 'j1' } } }), false)
+eq(pcall(Commands.run, 'transfer_pair_metadata', { pairs = { { from = 'j1', to = 'gone' } } }), false)
+eq(pcall(Commands.run, 'transfer_pair_metadata', { pairs = {} }), false)
+
 print('commands ok')

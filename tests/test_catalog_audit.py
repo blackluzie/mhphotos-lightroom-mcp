@@ -388,6 +388,10 @@ def test_review_groups_filter_by_level_and_cover_near_duplicates():
     assert ca.review_groups({"findings": findings}, "video_no_date")[0][0]["set"] == "Sonstiges"
 
 
+def summary_counts(an):
+    return an.summary()["counts"]
+
+
 def test_jpeg_is_kept_for_review_when_the_raw_file_is_gone_or_has_less_work(tmp_path):
     day = tmp_path / "2020-2029/2021/2021-07/2021-07-14"
     day.mkdir(parents=True)
@@ -402,7 +406,9 @@ def test_jpeg_is_kept_for_review_when_the_raw_file_is_gone_or_has_less_work(tmp_
     pairs = {f["id"]: f for f in an.findings["jpeg_with_raw"]}
     assert "check" not in pairs["jpgA"]
     assert pairs["jpgB"]["check_reason"] == "RAW-Datei fehlt"
-    assert pairs["jpgC"]["check_reason"] == "JPEG hat mehr Arbeit als das RAW"  # 5 stars against one keyword
+    assert pairs["jpgC"]["jpeg_has"] == ["rating"]  # 5 stars against one keyword on the RAW
+    assert pairs["jpgC"]["check_reason"] == "JPEG hat mehr als das RAW: Sterne"
+    assert summary_counts(an)["jpeg_with_raw_transferable"] == 1
     summary = an.summary()
     assert summary["counts"]["jpeg_with_raw_to_check"] == 2 and summary["counts"]["raw_file_missing"] == 1
     assert "raw_files_unverified" not in summary
@@ -422,3 +428,79 @@ def test_offline_volume_is_unverified_not_missing():
     groups, _ = ca.review_groups({"findings": an.findings}, "reimported_export")
     assert [(g["name"], g["photo_ids"]) for g in groups] == [
         ("Export wieder importiert", []), ("Export wieder importiert – erst prüfen", ["exp"])]
+
+
+async def _pairs_on_mock(monkeypatch):
+    """Two JPEGs next to the mock's RAWs: j1 is plain but sits in an album, j2 has more stars than its RAW."""
+    from mhphotos_lightroom_mcp.adapters import Collection, Photo
+    a = server._adapter
+    a._photos["j1"] = Photo("j1", "IMG_0001.jpg", 0, "none", (), "2026-05-01T10:15:00", "Canon EOS R5")
+    a._photos["j2"] = Photo("j2", "IMG_0002.jpg", 5, "picked", ("portrait", "best"), "2026-05-01T10:17:30",
+                            "Canon EOS R5", {"title": "Blick"})
+    a._collections[2] = Collection("c3", "Leer", ("j1",))
+    monkeypatch.setenv("MHPHOTOS_ALLOW_WRITES", "1")
+    await server.catalog_audit_start()
+    st = await _finish()
+    assert st["last_result"]["summary"]["counts"]["jpeg_with_raw"] == 2
+    return a
+
+
+async def test_jpeg_in_an_album_is_not_offered_for_removal(monkeypatch):
+    a = await _pairs_on_mock(monkeypatch)
+    first = {f["id"]: f for f in (await server.catalog_audit_results("jpeg_with_raw"))["items"]}
+    assert "check" not in first["j1"] and first["j2"]["jpeg_has"] == ["rating"]
+    dry = await server.catalog_audit_collections("jpeg_with_raw")
+    assert dry["albums_checked"] == {"checked": 2, "in_album": 1, "published": 0}
+    assert dry["first_collections"] == ["Duplikate › JPEG neben RAW – erst prüfen (2)"]
+    after = {f["id"]: f for f in (await server.catalog_audit_results("jpeg_with_raw"))["items"]}
+    assert after["j1"]["check_reason"] == "JPEG hat mehr als das RAW: Sammlung"
+    assert after["j1"]["in_collections"] == ["Leer"]
+    # taken out of the album again, the next look clears it
+    a._collections[2] = type(a._collections[2])("c3", "Leer", ())
+    again = await server.catalog_audit_collections("jpeg_with_raw")
+    assert again["albums_checked"]["in_album"] == 0
+    assert again["first_collections"][0] == "Duplikate › JPEG neben RAW – entfernen (1)"
+
+
+async def test_transfer_from_jpeg_to_raw_makes_the_jpeg_removable(monkeypatch):
+    a = await _pairs_on_mock(monkeypatch)
+    a.published = {"j1": ["MHPhotos/Inbox"]}
+    dry = await server.jpeg_raw_transfer()
+    assert dry["dry_run"] is True and dry["candidates"] == 2 and dry["pairs_with_changes"] == 2
+    by_file = {c["jpeg"]: c for c in dry["changes"]}
+    assert by_file["IMG_0002.jpg"]["rating"] == 5 and by_file["IMG_0002.jpg"]["keywords"] == ["best"]
+    assert by_file["IMG_0001.jpg"]["collections"] == ["Leer"] and by_file["IMG_0001.jpg"]["published"]
+    assert a.get_photo("p2").rating == 3  # a dry run changes nothing
+    done = await server.jpeg_raw_transfer(confirm=True)
+    assert done["applied"] is True and done["raws_changed"] == 2 and done["remaining"] == 0
+    assert done["now_removable"] == 1 and done["still_to_check_because"] == {"veröffentlicht": 1}
+    raw = a.get_photo("p2")
+    assert (raw.rating, raw.flag, raw.keywords, raw.extra["title"]) == (5, "picked", ("portrait", "best"), "Blick")
+    assert a.get_photo("p1").rating == 5  # untouched: its JPEG had nothing more
+    assert "p1" in a._collections[2].photo_ids
+    assert (await server.jpeg_raw_transfer())["nothing_to_do"] is True
+    groups = (await server.catalog_audit_collections("jpeg_with_raw"))["first_collections"]
+    assert groups == ["Duplikate › JPEG neben RAW – entfernen (1)", "Duplikate › JPEG neben RAW – erst prüfen (1)"]
+    log = (await server.list_changes())["changes"][0]
+    assert log["tool"] == "jpeg_raw_transfer"
+
+
+async def test_pair_tools_with_a_plug_in_that_cannot_answer(monkeypatch):
+    from mhphotos_lightroom_mcp.bridge import BridgeError
+    a = await _pairs_on_mock(monkeypatch)
+
+    def old_plugin(*_args):
+        raise BridgeError("unknown command: pair_usage")
+
+    monkeypatch.setattr(a, "pair_usage", old_plugin)
+    dry = await server.catalog_audit_collections("jpeg_with_raw")
+    assert "unknown command" in dry["albums_checked"]["skipped"] and "0.1.31" in dry["albums_checked"]["hint"]
+    assert (await server.jpeg_raw_transfer())["code"] == "plugin_error"
+    monkeypatch.delenv("MHPHOTOS_ALLOW_WRITES")
+    assert (await server.jpeg_raw_transfer(confirm=True))["code"] == "disabled"
+
+
+def test_http_service_offers_the_transfer_only_with_writes():
+    assert "jpeg_raw_transfer" in http_service.WRITE_TOOLS
+    assert "jpeg_raw_transfer" not in http_service.ADDITIVE_TOOLS
+

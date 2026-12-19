@@ -37,7 +37,7 @@ WRITE_TOOLS = (
     'build_smart_previews', 'set_custom_metadata', 'send_webhook', 'auto_tone', 'add_to_collection', 'remove_from_collection', 'create_virtual_copies',
     'virtual_copy_job', 'undo_last_change',
     'apply_preset', 'apply_develop_settings', 'sync_develop_settings', 'create_preset', 'crop_to_aspect',
-    'catalog_audit_collections', 'set_location', 'rotate_photos',
+    'catalog_audit_collections', 'jpeg_raw_transfer', 'set_location', 'rotate_photos',
     'archive_candidates_collections', 'presort_apply', 'merge_keywords', 'mark_online_in_lightroom',
     'spot_photos_collections', 'fill_gps_gaps', 'print_candidates_collections', 'calendar_collections',
 )
