@@ -186,6 +186,10 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
     photos of pair findings in full and takes the rest from the last full run: enough to see what a clean-up
     round changed (removed, moved, carried over). It does not see stars, keywords or edits changed on other
     photos, so run a full check from time to time. Fingerprints of duplicate candidates are kept between runs.
+    `catalog_audit_start(reanalyse=true)` asks Lightroom nothing: the records kept from the last run go through
+    the rules again, for when an update changed a rule (`based_on` says how old the catalog data is).
+    The date tools (`photos_by_date` and the ones built on it) answer `code: "index_building"` while Lightroom
+    builds its capture-date index, instead of running into the time limit: ask again a minute later.
 11. `cleanup_plan()` → `log` is the clean-up log (`audit/cleanup-log.json`): every check with its open points,
     every set of review collections and every transfer, plus what went down since the first check.
 6. The summary of a finished check has `storage`: GB per capture year on the NAS and `freeable_gb` (duplicates,

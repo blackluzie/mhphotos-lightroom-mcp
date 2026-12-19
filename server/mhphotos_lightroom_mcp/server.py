@@ -979,12 +979,66 @@ def _check_range(captured_from: str, captured_to: str) -> dict[str, Any] | None:
     return None
 
 
+# The first question by capture date makes the plug-in build an index of the whole catalog, which takes
+# minutes on 250k+ photos, longer than one tool call may. So that question runs in a thread that outlives the
+# call; meanwhile every date tool answers "index_building" instead of running into the time limit.
+RANGE_WAIT = 40.0  # seconds one tool call waits for the first page
+_range_run: dict[str, Any] | None = None
+
+
+def _fetch_first_page(run: dict[str, Any]) -> None:
+    try:
+        run["result"] = run["adapter"].photos_by_date(*run["args"])
+    except NotFoundError as exc:
+        run["result"] = {"error": str(exc)}
+    except BridgeUnavailable as exc:
+        run["result"] = {"error": str(exc), "code": "unavailable"}
+    except BridgeError as exc:
+        run["result"] = {"error": f"Lightroom reported: {exc}", "code": "plugin_error"}
+    except Exception as exc:  # noqa: BLE001 - a thread must not die silently; the caller gets the reason
+        run["result"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+
+async def _first_page(*args: Any) -> dict[str, Any]:
+    """The first page of a date range; {"error", "code": "index_building"} while the plug-in is still busy."""
+    global _range_run
+    deadline = time.monotonic() + RANGE_WAIT
+    run = _range_run
+    if run is not None and run["result"] is None and (run["args"] != args or run["adapter"] is not _adapter):
+        while run["result"] is None and time.monotonic() < deadline:  # another range is warming the index up
+            await anyio.sleep(0.2)
+        if run["result"] is None:
+            return _index_building(run)
+        run = None
+    unread = run is not None and run["args"] == args and not run["taken"]  # the answer an earlier call waited for
+    if run is None or run["adapter"] is not _adapter or (run["result"] is not None and not unread):
+        run = {"args": args, "adapter": _adapter, "result": None, "taken": False, "started": time.monotonic()}
+        _range_run = run
+        threading.Thread(target=_fetch_first_page, args=(run,), name="date-index", daemon=True).start()
+    while run["result"] is None and time.monotonic() < deadline:
+        await anyio.sleep(0.05)
+    if run["result"] is None:
+        return _index_building(run)
+    run["taken"] = True
+    return run["result"]
+
+
+def _index_building(run: dict[str, Any]) -> dict[str, Any]:
+    return {"error": "Lightroom is still building its capture-date index of the whole catalog (once after "
+                     "Lightroom starts or after refresh=true, a few minutes on a large catalog). Ask again in "
+                     "a minute; the work goes on meanwhile.",
+            "code": "index_building", "running_seconds": round(time.monotonic() - run["started"])}
+
+
 async def _range(captured_from: str, captured_to: str, refresh: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
     """Every photo captured in the range (virtual copies excluded), oldest first."""
     out: list[dict[str, Any]] = []
     offset = 0
     while True:
-        res = await _run(_adapter.photos_by_date, captured_from, captured_to, offset, RANGE_PAGE, refresh and offset == 0)
+        if offset == 0:
+            res = await _first_page(captured_from, captured_to, 0, RANGE_PAGE, refresh)
+        else:
+            res = await _run(_adapter.photos_by_date, captured_from, captured_to, offset, RANGE_PAGE, False)
         if _is_error(res):
             return res
         out += [r for r in res.get("photos") or [] if r.get("id") and not r.get("vc")]
@@ -1307,7 +1361,8 @@ AUDIT_KINDS = ", ".join(catalog_audit.KINDS)
 
 @mcp.tool()
 async def catalog_audit_start(
-    year: int | None = None, check_files: bool = False, quick: bool = False, restart: bool = False
+    year: int | None = None, check_files: bool = False, quick: bool = False, restart: bool = False,
+    reanalyse: bool = False,
 ) -> dict[str, Any]:
     """Start a read-only check of the whole catalog: photos in the wrong date folder, and duplicates.
 
@@ -1328,10 +1383,18 @@ async def catalog_audit_start(
     comes from the last full run. Minutes instead of hours, enough to see what a clean-up round changed
     (photos removed, moved to another folder, values carried over). It does not notice stars, keywords or
     edits changed on other photos: run a full check from time to time.
+    reanalyse=true (whole catalog only): no Lightroom call at all. The records kept from the last run go
+    through the rules once more (seconds to a few minutes), for when a rule changed with an update: other
+    pairs, another copy kept. The result says reanalysed and based_on = when Lightroom was last read; what
+    changed in the catalog since then is not in it.
     Changes nothing; only one run at a time.
     """
     if year is not None and not 1900 <= year <= 2200:
         return {"error": "year must be four digits"}
+    if reanalyse and (year is not None or quick):
+        return {"error": "reanalyse works on the whole catalog only and not together with quick."}
+    if reanalyse and (reason := catalog_audit.reanalyse_blocker()):
+        return {"error": reason, "code": "no_records"}
     if quick and year is not None:
         return {"error": "quick works on the whole catalog only: leave year out."}
     if quick and (reason := catalog_audit.quick_blocker()):
@@ -1342,7 +1405,7 @@ async def catalog_audit_start(
         lambda y, start: adapter.audit_scan(y, start),
         page_after=lambda after, limit, refresh: adapter.audit_page_after(after, limit, refresh),
         page_lids=lambda lids: adapter.audit_page_lids(lids),
-        index=lambda start: adapter.audit_index(start), restart=restart, quick=quick)
+        index=lambda start: adapter.audit_index(start), restart=restart, quick=quick, reanalyse=reanalyse)
     return {"started": started, **job.status(),
             **({} if started else {"hint": "A run is already in progress; see catalog_audit_status."})}
 
@@ -1375,7 +1438,7 @@ async def catalog_audit_status() -> dict[str, Any]:
         saved = catalog_audit.load_result()
         if saved:
             out["last_result"] = {k: saved.get(k) for k in ("finished_at", "seconds", "year", "summary",
-                                                             "unsupported_keys", "quick", "based_on", "changes")
+                                                             "unsupported_keys", "quick", "reanalysed", "based_on", "changes")
                                   if k in saved}
     if out["status"] != "running" and (partial := catalog_audit.resumable()):
         out["resumable"] = {"read": partial.get("read"), "total": partial.get("total"),

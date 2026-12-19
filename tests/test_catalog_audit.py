@@ -781,3 +781,22 @@ def test_video_copy_in_a_date_folder_is_kept_over_the_one_without_date(tmp_path)
     [group] = an.findings["duplicates"]
     assert group["keep"]["id"] == "sorted"
     assert [r["id"] for r in group["remove"]] == ["loose"]
+
+
+async def test_reanalyse_runs_the_kept_records_through_the_rules_again(monkeypatch):
+    assert (await server.catalog_audit_start(reanalyse=True))["code"] == "no_records"
+    assert "whole catalog" in (await server.catalog_audit_start(reanalyse=True, year=2026))["error"]
+    a = await _pairs_on_mock(monkeypatch)
+    full = (await server.catalog_audit_status())["last_result"]
+    for name in ("audit_page", "audit_page_after", "audit_page_lids", "audit_index", "audit_scan"):
+        monkeypatch.setattr(a, name, lambda *args: pytest.fail("Lightroom must not be asked"))
+    # a rule changed with an update: nothing counts as a pair any more
+    monkeypatch.setattr(ca.Analysis, "finish_pairs", lambda self: None)
+    started = await server.catalog_audit_start(reanalyse=True)
+    assert started["started"] is True and started["reanalyse"] is True
+    st = await _finish()
+    last = st["last_result"]
+    assert st["status"] == "done" and last["reanalysed"] is True and last["based_on"] == full["finished_at"]
+    assert last["summary"]["photos_considered"] == full["summary"]["photos_considered"]
+    assert full["summary"]["counts"]["jpeg_with_raw"] == 2 and last["summary"]["counts"]["jpeg_with_raw"] == 0
+    assert ca.record_store().meta()["finished_at"] == full["finished_at"], "the records stay as they were"
