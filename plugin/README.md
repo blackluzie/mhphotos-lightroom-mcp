@@ -73,6 +73,8 @@ not yet checked, or checked with a note:
 - [ ] 0.1.31: `catalog_audit_collections(kind="jpeg_with_raw")` (dry run) shows `albums_checked` with counts, not
       `skipped`; note how long the first call takes on the real catalog (it walks every collection once). A JPEG
       that is in an album or in a publish service lands in *erst prüfen*
+- [ ] 0.1.32: a second `jpeg_raw_transfer` right after a confirmed one answers at once (the plug-in keeps its
+      album list instead of walking every collection again)
 - [ ] 0.1.31: `jpeg_raw_transfer(limit=1)` dry run, then `confirm=true` on one pair: the RAW shows the JPEG's stars,
       keywords and album in Lightroom; a RAW with more stars than its JPEG keeps them
 - [ ] 0.1.29: after `catalog_audit_start()` (whole catalog) `photo_stats()` writes `stats/foto-statistik.html` in the config folder; the page opens offline, switches years, language and light/dark, and shows aperture, ISO and shutter (they are empty with an older snapshot).

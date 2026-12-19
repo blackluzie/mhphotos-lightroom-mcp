@@ -457,6 +457,8 @@ async def test_jpeg_in_an_album_is_not_offered_for_removal(monkeypatch):
     assert after["j1"]["in_collections"] == ["Leer"]
     # taken out of the album again, the next look clears it
     a._collections[2] = type(a._collections[2])("c3", "Leer", ())
+    assert (await server.catalog_audit_collections("jpeg_with_raw"))["albums_checked"]["in_album"] == 1  # kept answer
+    server._usage_run["done_at"] -= server.PAIR_USAGE_KEEP + 1
     again = await server.catalog_audit_collections("jpeg_with_raw")
     assert again["albums_checked"]["in_album"] == 0
     assert again["first_collections"][0] == "Duplikate › JPEG neben RAW – entfernen (1)"
@@ -485,6 +487,30 @@ async def test_transfer_from_jpeg_to_raw_makes_the_jpeg_removable(monkeypatch):
     assert log["tool"] == "jpeg_raw_transfer"
 
 
+async def test_slow_album_question_runs_in_the_background(monkeypatch):
+    """Lightroom needs longer than one call may take: the call says so, the next one picks the answer up."""
+    import threading
+    a = await _pairs_on_mock(monkeypatch)
+    release, calls, real = threading.Event(), [], a.pair_usage
+
+    def slow(*args):
+        calls.append(1)
+        release.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(a, "pair_usage", slow)
+    monkeypatch.setattr(server, "PAIR_USAGE_WAIT", 0.2)
+    first = await server.catalog_audit_collections("jpeg_with_raw", confirm=True)
+    assert first["albums_check_running"] is True and "applied" not in first
+    assert (await server.jpeg_raw_transfer())["albums_check_running"] is True
+    release.set()
+    monkeypatch.setattr(server, "PAIR_USAGE_WAIT", 5.0)
+    dry = await server.catalog_audit_collections("jpeg_with_raw")
+    assert dry["albums_checked"] == {"checked": 2, "in_album": 1, "published": 0}
+    assert len(calls) == 1  # asked once, the second call picked the answer up
+    assert (await server.jpeg_raw_transfer())["candidates"] == 2
+
+
 async def test_pair_tools_with_a_plug_in_that_cannot_answer(monkeypatch):
     from mhphotos_lightroom_mcp.bridge import BridgeError
     a = await _pairs_on_mock(monkeypatch)
@@ -496,6 +522,7 @@ async def test_pair_tools_with_a_plug_in_that_cannot_answer(monkeypatch):
     dry = await server.catalog_audit_collections("jpeg_with_raw")
     assert "unknown command" in dry["albums_checked"]["skipped"] and "0.1.31" in dry["albums_checked"]["hint"]
     assert (await server.jpeg_raw_transfer())["code"] == "plugin_error"
+    assert server._usage_run is None  # a failed question is not kept
     monkeypatch.setattr(a, "pair_usage", lambda *_a: {"usage": {}, "published_error": "no publish services"})
     partly = (await server.catalog_audit_collections("jpeg_with_raw"))["albums_checked"]
     assert partly["published_not_checked"] == "no publish services" and partly["checked"] == 2

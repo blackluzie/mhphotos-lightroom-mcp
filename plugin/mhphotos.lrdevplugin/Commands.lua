@@ -1348,8 +1348,9 @@ end
 -- ---------------------------------------------------------------- JPEG+RAW pairs (0.1.31)
 -- Which photos sit in a normal collection or a published one: asked before JPEGs next to their RAW are put up
 -- for removal, because a JPEG in an album (or online) must not vanish unnoticed. The collections are walked
--- once (smart collections and the review sets of this server left out) and the result is reused for a while.
-local USAGE_TTL = 120
+-- once (smart collections and the review sets of this server left out) and the result is reused for a while:
+-- the walk takes minutes on a large catalog, and the transfer that follows the question must not repeat it.
+local USAGE_TTL = 900
 local MAX_USAGE_IDS = 2000
 local MAX_PAIRS = 100
 local usageCache
@@ -1527,7 +1528,14 @@ function Commands.transfer_pair_metadata(args)
           for _, coll in ipairs(plan.collectionObjects or {}) do coll:addPhotos({ raw }) end
         end
       end)
-      usageCache = nil
+      -- the kept list learns the RAWs' new albums, so the next call need not walk the catalog again
+      for _, w in ipairs(work) do
+        for n, coll in ipairs(w.plan.collectionObjects or {}) do
+          local e = usageEntry(cache.map, w.raw)
+          e.collections[#e.collections + 1] = w.plan.collections[n]
+          e.objects[#e.objects + 1] = coll
+        end
+      end
     end
   end
   local out = {}
