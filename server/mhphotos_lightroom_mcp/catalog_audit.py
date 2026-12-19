@@ -19,7 +19,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -32,10 +32,17 @@ MIN_YEAR = 1990
 RETRY_SECONDS = 5.0
 KINDS = ("wrong_folder", "no_date", "implausible_date", "unrecognised_folder", "missing_file",
          "duplicates", "possible_duplicates", "non_photo", "jpeg_with_raw", "reimported_export",
-         "video_no_date", "date_in_name", "near_duplicates")
+         "video_no_date", "date_in_name", "near_duplicates", "heic_with_jpeg", "iphone_edited",
+         "live_photo_video")
 NEAR_DUPLICATE_SIZE = 0.01  # copies whose file sizes differ by at most 1 % (other metadata, same image)
 RAW_FORMATS = {"RAW", "DNG"}
 JPEG_FORMATS = {"JPG", "JPEG", "HEIC", "HEIF"}
+HEIC_FORMATS = {"HEIC", "HEIF"}
+RAW_EXTENSIONS = {".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2",
+                  ".pef", ".raw", ".3fr", ".iiq", ".x3f"}
+PAIR_TIME_SLACK = 2  # seconds a JPEG may be off its RAW of the same name in the same folder
+LIVE_PHOTO_MAX_BYTES = 20 * 1024 * 1024  # the clip of a Live Photo is a few MB; longer videos are real videos
+_IPHONE_EDIT = re.compile(r"^img_e(\d{3,})$")
 # Portrait and landscape sizes of common phone, tablet and computer screens.
 SCREEN_SIZES = {frozenset(s) for s in (
     (750, 1334), (828, 1792), (1125, 2436), (1170, 2532), (1179, 2556), (1242, 2688), (1284, 2778),
@@ -222,6 +229,46 @@ def pair_work(rec: dict[str, Any]) -> dict[str, Any]:
             "edits": 1 if rec.get("edited") else 0, "copies": 1 if rec.get("copies") else 0}
 
 
+class _Item:
+    """One photo in the indexes of the pair search (slots: there is one per photo of the catalog)."""
+
+    __slots__ = ("cam", "edge", "fmt", "id", "parts", "path", "serial", "size", "t", "work")
+
+    def __init__(self, rec: dict[str, Any]) -> None:
+        self.id = rec["id"]
+        self.path = rec.get("path") or ""
+        self.fmt = (rec.get("fmt") or "").upper()
+        self.t = rec.get("t") or ""
+        self.cam = rec.get("cam") or ""
+        self.serial = rec.get("serial") or ""
+        self.edge = max(rec.get("w") or 0, rec.get("h") or 0)
+        self.size = rec.get("size")
+        self.work = keep_score(rec, False)
+        self.parts = tuple(pair_work(rec).items())
+
+    @property
+    def raw(self) -> bool:
+        return self.fmt in RAW_FORMATS
+
+    @property
+    def folder(self) -> PurePosixPath:
+        return PurePosixPath(self.path).parent
+
+    @property
+    def stem(self) -> str:
+        return PurePosixPath(self.path).stem.lower()
+
+    def brief(self) -> dict[str, Any]:
+        return {"id": self.id, "file": PurePosixPath(self.path).name, "folder": short_folder(self.path)}
+
+
+def seconds_apart(a: str, b: str) -> float | None:
+    try:
+        return abs((datetime.fromisoformat(a) - datetime.fromisoformat(b)).total_seconds())
+    except ValueError:
+        return None
+
+
 def jpeg_extra(jpg: dict[str, Any], raw: dict[str, Any]) -> list[str]:
     """The parts in which the JPEG holds more than the RAW (keys of PAIR_LABELS)."""
     return [k for k, v in jpg.items() if v > raw.get(k, 0)]
@@ -238,6 +285,8 @@ def set_pair_check(entry: dict[str, Any]) -> None:
         entry.pop("jpeg_has", None)
     if entry.get("raw_missing"):
         entry["check"], entry["check_reason"] = True, RAW_MISSING
+    elif entry.get("uncertain"):  # found by name only, with a doubt: a person decides
+        entry["check"], entry["check_reason"] = True, entry["uncertain"]
     elif has:
         entry["check"], entry["check_reason"] = True, pair_reason(has)
     else:
@@ -245,15 +294,22 @@ def set_pair_check(entry: dict[str, Any]) -> None:
         entry.pop("check_reason", None)
 
 
+PAIR_KINDS = ("jpeg_with_raw", "reimported_export", "heic_with_jpeg")
+
+
+def transferable(entry: dict[str, Any]) -> bool:
+    """The JPEG holds stars, keywords or albums that jpeg_raw_transfer can carry over to its partner."""
+    return (not entry.get("raw_missing") and not entry.get("uncertain")
+            and bool(set(entry.get("jpeg_has") or []) & set(TRANSFERABLE)))
+
+
 def pair_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
-    pairs = [f for k in ("jpeg_with_raw", "reimported_export") for f in findings.get(k) or []]
+    pairs = [f for k in PAIR_KINDS for f in findings.get(k) or []]
     return {
-        "jpeg_with_raw_to_check": sum(1 for f in findings.get("jpeg_with_raw") or [] if f.get("check")),
-        "reimported_export_to_check": sum(1 for f in findings.get("reimported_export") or [] if f.get("check")),
+        **{f"{k}_to_check": sum(1 for f in findings.get(k) or [] if f.get("check")) for k in PAIR_KINDS},
         "raw_file_missing": sum(1 for f in pairs if f.get("check_reason") == RAW_MISSING),
-        "jpeg_with_raw_transferable": sum(
-            1 for f in findings.get("jpeg_with_raw") or []
-            if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)),
+        "jpeg_with_raw_transferable": sum(1 for f in findings.get("jpeg_with_raw") or [] if transferable(f)),
+        "heic_with_jpeg_transferable": sum(1 for f in findings.get("heic_with_jpeg") or [] if transferable(f)),
     }
 
 
@@ -352,7 +408,8 @@ class Analysis:
         self.unreadable = 0
         self.raw_unverified = 0  # JPEG+RAW pairs whose RAW file could not be looked at (volume offline, no access)
         self._dupes: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
-        self._moments: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        self._moments: dict[tuple, list[_Item]] = defaultdict(list)
+        self._names: dict[tuple[str, str], list[_Item]] = defaultdict(list)  # (folder, file stem) -> photos
         self.rows: list[list[Any]] = []  # compact catalog snapshot (SNAPSHOT_FIELDS), see save_snapshot
 
     def in_scope(self, rec: dict[str, Any]) -> bool:
@@ -385,12 +442,11 @@ class Analysis:
                 self.findings["missing_file"].append(_entry(rec))
         if reasons := non_photo_reasons(rec):
             self.findings["non_photo"].append(_entry(rec, reasons=reasons))
-        fmt = (rec.get("fmt") or "").upper()
-        if rec.get("t") and (fmt in RAW_FORMATS or fmt in JPEG_FORMATS):
-            self._moments[(rec["t"], rec.get("cam") or "", rec.get("serial") or "")].append({
-                "id": rec["id"], "path": rec.get("path") or "", "raw": fmt in RAW_FORMATS,
-                "edge": max(rec.get("w") or 0, rec.get("h") or 0), "work": keep_score(rec, False),
-                "parts": pair_work(rec), "size": rec.get("size")})
+        if rec.get("path"):
+            item = _Item(rec)
+            self._names[(str(item.folder), item.stem)].append(item)
+            if item.t and (item.raw or item.fmt in JPEG_FORMATS):
+                self._moments[(item.t, item.cam, item.serial)].append(item)
         if key := duplicate_key(rec):
             self._dupes[key].append({
                 "id": rec["id"], "path": rec.get("path") or "", "size": rec.get("size"), "t": rec.get("t"),
@@ -401,6 +457,25 @@ class Analysis:
         self.finish_pairs()
         self.finish_duplicates(progress)
 
+    def _pair(self, kind: str, jpg: _Item, keep: _Item, folders: dict[str, bool], match: str | None = None,
+              uncertain: str | None = None) -> None:
+        entry: dict[str, Any] = {"id": jpg.id, "file": PurePosixPath(jpg.path).name, "bytes": jpg.size,
+                                 "folder": short_folder(jpg.path), "captured": jpg.t or keep.t or None,
+                                 "raw": keep.brief()}
+        if match:
+            entry["match"] = match
+        if PurePosixPath(jpg.path).suffix.lower() in RAW_EXTENSIONS:  # Lightroom calls a RAW file a JPEG: look first
+            uncertain = uncertain or "Dateiendung eines RAW, aber Lightroom meldet kein RAW-Format"
+        if uncertain:
+            entry["uncertain"] = uncertain
+        state = raw_file_state(keep.path, folders)
+        self.raw_unverified += state == "unknown"
+        if state == "missing":
+            entry["raw_missing"] = True
+        entry["jpeg_has"] = jpeg_extra(dict(jpg.parts), dict(keep.parts))
+        set_pair_check(entry)
+        self.findings[kind].append(entry)
+
     def finish_pairs(self) -> None:
         """JPEGs shot together with a RAW (camera RAW+JPEG), and exports imported again.
 
@@ -410,34 +485,100 @@ class Analysis:
         being offered for removal when it holds something its RAW lacks (jpeg_has: more stars, a pick
         flag, more keywords, a colour label, edits, virtual copies) or when the RAW's file is gone
         (raw_missing), because then the JPEG is the only copy of the picture.
+
+        Pairs the strict rule misses are found in two more ways (match): "name" = a RAW of the same name in
+        the same folder whose time is at most two seconds off or whose camera is written differently; "moment"
+        = the only RAW and the only JPEG of one second and camera in one folder under different names. A
+        "moment" pair, and a RAW of the same name whose time is whole hours off (time zone) or missing, is
+        marked uncertain and so always goes to "erst prüfen" (it may be a merged HDR or panorama DNG).
+
+        heic_with_jpeg: the JPEG copy an iPhone (or an export) left next to its HEIC of the same second and name.
         """
         folders: dict[str, bool] = {}
-        for (taken, _cam, _serial), items in self._moments.items():
-            raws = [i for i in items if i["raw"]]
-            if not raws:
-                continue
-            for jpg in (i for i in items if not i["raw"]):
-                named = [r for r in raws if same_name(jpg["path"], r["path"])]
+        paired: set[str] = set()
+
+        def kind_of(jpg: _Item, raw: _Item) -> str:
+            full_size = not raw.edge or jpg.edge >= 0.9 * raw.edge
+            return "jpeg_with_raw" if jpg.folder == raw.folder and full_size else "reimported_export"
+
+        for (_taken, cam, _serial), items in self._moments.items():
+            raws = [i for i in items if i.raw]
+            stills = [i for i in items if not i.raw]
+            for jpg in stills if raws else []:
+                named = [r for r in raws if same_name(jpg.path, r.path)]
                 if not named:
                     continue
                 # of several copies of the RAW: the one in the JPEG's folder, then the one worked on
-                folder = PurePosixPath(jpg["path"]).parent
-                raw = max(named, key=lambda r: (PurePosixPath(r["path"]).parent == folder, r["work"]))
-                same_folder = PurePosixPath(jpg["path"]).parent == PurePosixPath(raw["path"]).parent
-                full_size = not raw["edge"] or jpg["edge"] >= 0.9 * raw["edge"]
-                kind = "jpeg_with_raw" if same_folder and full_size else "reimported_export"
-                entry = {"id": jpg["id"], "file": PurePosixPath(jpg["path"]).name, "bytes": jpg["size"],
-                         "folder": short_folder(jpg["path"]), "captured": taken,
-                         "raw": {"id": raw["id"], "file": PurePosixPath(raw["path"]).name,
-                                 "folder": short_folder(raw["path"])}}
-                state = raw_file_state(raw["path"], folders)
-                self.raw_unverified += state == "unknown"
-                if state == "missing":
-                    entry["raw_missing"] = True
-                entry["jpeg_has"] = jpeg_extra(jpg["parts"], raw["parts"])
-                set_pair_check(entry)
-                self.findings[kind].append(entry)
+                raw = max(named, key=lambda r: (r.folder == jpg.folder, r.work))
+                self._pair(kind_of(jpg, raw), jpg, raw, folders)
+                paired.add(jpg.id)
+            # one RAW and one JPEG of this second and camera in one folder: a pair under two names
+            if cam and len(raws) == 1 and len(stills) == 1 and stills[0].id not in paired:
+                jpg, raw = stills[0], raws[0]
+                if jpg.folder == raw.folder and (not raw.edge or jpg.edge >= 0.9 * raw.edge):
+                    self._pair("jpeg_with_raw", jpg, raw, folders, match="moment",
+                               uncertain="anderer Dateiname als das RAW (gleiche Sekunde und Kamera)")
+                    paired.add(jpg.id)
+            heics = [i for i in stills if i.fmt in HEIC_FORMATS]
+            for jpg in (i for i in stills if i.fmt not in HEIC_FORMATS and i.id not in paired) if heics else ():
+                named = [h for h in heics if same_name(jpg.path, h.path)]
+                if named:
+                    heic = max(named, key=lambda h: (h.folder == jpg.folder, h.work))
+                    self._pair("heic_with_jpeg", jpg, heic, folders)
+                    paired.add(jpg.id)
         self._moments.clear()
+        self._pairs_by_name(paired, folders)
+        self._iphone_extras()
+        self._names.clear()
+
+    def _pairs_by_name(self, paired: set[str], folders: dict[str, bool]) -> None:
+        for (folder, stem), items in self._names.items():
+            for jpg in items:
+                if jpg.fmt not in JPEG_FORMATS or jpg.id in paired:
+                    continue
+                base = _COPY_SUFFIX.sub("", stem)
+                raws = [i for i in items if i.raw]
+                if base != stem:
+                    raws += [i for i in self._names.get((folder, base), ()) if i.raw]
+                if not raws:
+                    continue
+                if not jpg.t or not any(r.t for r in raws):
+                    raw = max(raws, key=lambda r: r.work)
+                    self._pair("jpeg_with_raw", jpg, raw, folders, match="name",
+                               uncertain="Aufnahmezeit fehlt: nur am Dateinamen als Paar erkannt")
+                    continue
+                gap, raw = min(((seconds_apart(jpg.t, r.t), r) for r in raws if r.t),
+                               key=lambda x: (x[0] is None, x[0] or 0, -x[1].work))
+                if gap is None:
+                    continue
+                full_size = not raw.edge or jpg.edge >= 0.9 * raw.edge
+                kind = "jpeg_with_raw" if full_size else "reimported_export"
+                if gap <= PAIR_TIME_SLACK:
+                    self._pair(kind, jpg, raw, folders, match="name")
+                elif gap % 3600 == 0 and gap <= 86400:
+                    self._pair(kind, jpg, raw, folders, match="name",
+                               uncertain=f"Aufnahmezeit weicht um {int(gap // 3600)} h vom RAW ab (Zeitzone?)")
+
+    def _iphone_extras(self) -> None:
+        """Edited versions (IMG_E1234 next to IMG_1234) and the clips of Live Photos (IMG_1234.MOV)."""
+        for (folder, stem), items in self._names.items():
+            if m := _IPHONE_EDIT.match(stem):
+                originals = [i for i in self._names.get((folder, "img_" + m.group(1)), ()) if i.fmt != "VIDEO"]
+                for item in (i for i in items if i.fmt != "VIDEO") if originals else ():
+                    self.findings["iphone_edited"].append({
+                        "id": item.id, "file": PurePosixPath(item.path).name, "bytes": item.size,
+                        "folder": short_folder(item.path), "captured": item.t or None,
+                        "original": originals[0].brief()})
+            stills = [i for i in items if i.fmt in JPEG_FORMATS or i.raw]
+            if not stills:
+                continue
+            for clip in items:
+                if (clip.fmt == "VIDEO" and PurePosixPath(clip.path).suffix.lower() in (".mov", ".mp4")
+                        and 0 < int(clip.size or 0) <= LIVE_PHOTO_MAX_BYTES):
+                    self.findings["live_photo_video"].append({
+                        "id": clip.id, "file": PurePosixPath(clip.path).name, "bytes": clip.size,
+                        "folder": short_folder(clip.path), "captured": stills[0].t or None,
+                        "photo": stills[0].brief()})
 
     def finish_duplicates(self, progress: Callable[[int, int], None] | None = None) -> None:
         groups = [g for g in self._dupes.values() if len(g) > 1]
@@ -507,11 +648,14 @@ class Analysis:
                 "duplicates": total([r for g in self.findings["duplicates"] for r in g["remove"]]),
                 "near_duplicates": total([r for g in self.findings["near_duplicates"] for r in g["remove"]]),
                 "jpeg_with_raw": total([f for f in self.findings["jpeg_with_raw"] if not f.get("check")]),
+                "heic_with_jpeg": total([f for f in self.findings["heic_with_jpeg"] if not f.get("check")]),
                 "reimported_export": total([f for f in self.findings["reimported_export"] if not f.get("check")]),
                 "non_photo": total(self.findings["non_photo"]),
             },
         }
         storage["freeable_gb"]["sum"] = round(sum(storage["freeable_gb"].values()), 2)
+        if self.findings["live_photo_video"]:  # not counted as freeable: whether the clips go is a matter of taste
+            storage["live_photo_videos_gb"] = total(self.findings["live_photo_video"])
         return {"photos_scanned": self.scanned, "photos_considered": self.considered, "storage": storage,
                 "virtual_copies_skipped": self.virtual_copies, "counts": counts,
                 "wrong_folder_by_level": dict(levels), "wrong_folder_by_target_year": dict(sorted(by_year.items())),
@@ -584,6 +728,60 @@ def load_history() -> dict[str, Any]:
         return {}
 
 
+# ---------------------------------------------------------------- clean-up log
+# What was done when: every finished check with its open points, every set of review collections and every
+# transfer from JPEG to RAW. So the state of a clean-up that takes weeks can be read without a new check.
+LOG_KEEP = 500
+OPEN_KEYS = ("jpeg_with_raw", "heic_with_jpeg", "duplicates_to_remove", "near_duplicates_to_remove",
+             "reimported_export", "non_photo", "no_date", "video_no_date", "date_in_name")
+
+
+def log_path():
+    return config_dir() / "audit" / "cleanup-log.json"
+
+
+def load_log() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(log_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def log_event(what: str, **detail: Any) -> None:
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "what": what,
+             **{k: v for k, v in detail.items() if v is not None}}
+    _write_json(log_path(), (load_log() + [entry])[-LOG_KEEP:])
+
+
+def open_points(summary: dict[str, Any]) -> dict[str, Any]:
+    """The numbers a clean-up brings down, from the summary of a check."""
+    counts, levels = summary.get("counts") or {}, summary.get("wrong_folder_by_level") or {}
+    out: dict[str, Any] = {k: int(counts.get(k) or 0) for k in OPEN_KEYS}
+    out["wrong_year"] = int(levels.get("year") or 0) + int(levels.get("decade") or 0)
+    out["wrong_month_or_day"] = sum(int(levels.get(k) or 0) for k in ("month", "day", "no_day"))
+    storage = summary.get("storage") or {}
+    out["total_gb"] = storage.get("total_gb")
+    out["freeable_gb"] = (storage.get("freeable_gb") or {}).get("sum")
+    return out
+
+
+def log_progress(limit: int = 15) -> dict[str, Any] | None:
+    """The last events and, over the checks of the whole catalog, what went down since the first one."""
+    log = load_log()
+    if not log:
+        return None
+    out: dict[str, Any] = {"events": log[::-1][:limit]}
+    checks = [e for e in log if e.get("what") == "check" and e.get("scope") == "all" and e.get("open")]
+    if len(checks) > 1:
+        first, last = checks[0]["open"], checks[-1]["open"]
+        out["since_first_check"] = {
+            "first": checks[0]["at"], "latest": checks[-1]["at"],
+            "open_points": {k: {"first": first.get(k), "now": last.get(k)} for k in last
+                            if first.get(k) != last.get(k) and (first.get(k) or last.get(k))}}
+    return out
+
+
 def save_result(result: dict[str, Any]) -> None:
     history = load_history()
     scope = str(result.get("year") or "all")
@@ -594,6 +792,8 @@ def save_result(result: dict[str, Any]) -> None:
     history[scope] = entry
     _write_json(history_path(), history)
     _write_json(result_path(), result)
+    log_event("check", scope=scope, seconds=result.get("seconds"), quick=result.get("quick"),
+              open=open_points(result.get("summary") or {}))
 
 
 def _write_json(path, data: Any) -> None:
@@ -783,6 +983,7 @@ SINGLE = {
     "missing_file": "Datei fehlt",
     "video_no_date": "Videos ohne Aufnahmedatum",
     "date_in_name": "Datum steht im Dateinamen",
+    "live_photo_video": "Live-Photo-Videos",
 }
 
 
@@ -848,6 +1049,17 @@ def review_groups(result: dict[str, Any], kind: str, year: int | None = None,
                  "photo_ids": [f["id"] for f in items if not f.get("check")]},
                 {"set": "Duplikate", "name": "JPEG neben RAW – erst prüfen",
                  "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
+    if kind == "heic_with_jpeg":
+        items = findings.get(kind, [])
+        return [{"set": "Duplikate", "name": "JPEG neben HEIC – entfernen",
+                 "photo_ids": [f["id"] for f in items if not f.get("check")]},
+                {"set": "Duplikate", "name": "JPEG neben HEIC – erst prüfen",
+                 "photo_ids": [f["id"] for f in items if f.get("check")]}], "remove + check"
+    if kind == "iphone_edited":
+        items = findings.get(kind, [])
+        return [{"set": "iPhone", "name": "bearbeitete Fassung (IMG_E)", "photo_ids": [f["id"] for f in items]},
+                {"set": "iPhone", "name": "Original zur bearbeiteten Fassung",
+                 "photo_ids": list(dict.fromkeys(f["original"]["id"] for f in items))}], "edited + original"
     if kind == "reimported_export":
         items = findings.get(kind, [])
         return [{"set": "Sonstiges", "name": SINGLE[kind],

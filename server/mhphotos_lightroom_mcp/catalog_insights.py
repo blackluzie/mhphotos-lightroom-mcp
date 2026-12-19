@@ -20,16 +20,17 @@ from .catalog_audit import (
     JPEG_FORMATS,
     PAIR_LABELS,
     RAW_FORMATS,
-    TRANSFERABLE,
     folder_dates,
     level_matches,
+    name_date,
     same_name,
+    transferable,
 )
 
 GB = 1024 ** 3
 OVERVIEW_KINDS = ("wrong_folder", "no_date", "date_in_name", "video_no_date", "implausible_date", "unrecognised_folder",
                   "missing_file", "non_photo", "jpeg_with_raw", "reimported_export", "duplicates", "near_duplicates",
-                  "possible_duplicates")
+                  "possible_duplicates", "heic_with_jpeg", "iphone_edited", "live_photo_video")
 
 
 def _gb(n: float) -> float:
@@ -189,15 +190,87 @@ def folder_moves(result: dict[str, Any], photos: list[dict[str, Any]] | None, ye
     return out
 
 
+# ---------------------------------------------------------------- photos and videos without a capture date
+def no_date_overview(photos: list[dict[str, Any]], top: int = 15, today: str | None = None) -> dict[str, Any]:
+    """What the files without a capture date are and how far they can still be placed in a year.
+
+    Per group (videos, photos) and in total: files and GB, and where a date could come from: the file name
+    (date_in_name), else the folder (a day, month or year folder), else nothing (no_hint). by_folder_year shows
+    in which year folders they sit, largest_folders where the space is.
+    """
+    def empty() -> dict[str, Any]:
+        return {"files": 0, "bytes": 0, "date_in_name": 0, "date_in_name_bytes": 0, "folder_day": 0,
+                "folder_month": 0, "folder_year": 0, "no_hint": 0, "no_hint_bytes": 0}
+
+    groups: dict[str, dict[str, Any]] = {"videos": empty(), "photos": empty()}
+    by_year: Counter[str] = Counter()
+    year_bytes: Counter[str] = Counter()
+    folders: Counter[str] = Counter()
+    folder_files: Counter[str] = Counter()
+    extensions: Counter[str] = Counter()
+    total = dated = 0
+    for p in photos:
+        total += 1
+        if p.get("t"):
+            dated += 1
+            continue
+        size = int(p.get("size") or 0)
+        g = groups["videos" if str(p.get("fmt") or "").upper() == "VIDEO" else "photos"]
+        g["files"] += 1
+        g["bytes"] += size
+        folder, name = p.get("folder") or "", str(p.get("file") or "")
+        extensions[PurePosixPath(name).suffix.lower() or "?"] += 1
+        folders[folder] += size
+        folder_files[folder] += 1
+        year, month, day = folder_dates(folder + "/x")
+        place = (day or month or year or "")[:4] or "kein Jahresordner"
+        by_year[place] += 1
+        year_bytes[place] += size
+        if name_date(name, today):
+            g["date_in_name"] += 1
+            g["date_in_name_bytes"] += size
+        elif day:
+            g["folder_day"] += 1
+        elif month:
+            g["folder_month"] += 1
+        elif year:
+            g["folder_year"] += 1
+        else:
+            g["no_hint"] += 1
+            g["no_hint_bytes"] += size
+
+    def show(g: dict[str, Any]) -> dict[str, Any]:
+        out = {k: v for k, v in g.items() if not k.endswith("bytes")}
+        out.update(gb=_gb(g["bytes"]), date_in_name_gb=_gb(g["date_in_name_bytes"]), no_hint_gb=_gb(g["no_hint_bytes"]))
+        return out
+
+    both = {k: groups["videos"][k] + groups["photos"][k] for k in empty()}
+    return {
+        "catalog_files": total, "with_capture_date": dated, "without": show(both),
+        "videos": show(groups["videos"]), "photos": show(groups["photos"]),
+        "by_folder_year": {y: {"files": n, "gb": _gb(year_bytes[y])} for y, n in sorted(by_year.items())},
+        "largest_folders": [{"folder": f, "files": folder_files[f], "gb": _gb(b)} for f, b in folders.most_common(top)],
+        "extensions": dict(extensions.most_common(12)),
+        "what_to_do": {
+            "date_in_name": "Datum steht im Dateinamen: write_name_dates_to_files schreibt es in JPEGs (erst eines "
+                            "testen); bei Videos in Lightroom 'Metadaten > Aufnahmezeit bearbeiten'.",
+            "folder_day/month/year": "Liegen schon in einem Datumsordner: dort lassen, Aufnahmezeit bei Bedarf in "
+                                     "Lightroom auf den Ordnertag setzen.",
+            "no_hint": "Weder Name noch Ordner nennen ein Datum: ansehen und von Hand einem Jahr zuordnen.",
+        },
+    }
+
+
 # ---------------------------------------------------------------- clean-up plan
-PROGRESS_KEYS = ("jpeg_with_raw", "duplicates_to_remove", "near_duplicates_to_remove", "reimported_export",
-                 "non_photo", "wrong_year", "no_date", "date_in_name")
+PROGRESS_KEYS = ("jpeg_with_raw", "heic_with_jpeg", "duplicates_to_remove", "near_duplicates_to_remove",
+                 "reimported_export", "non_photo", "wrong_year", "no_date", "date_in_name")
 
 
 def _plan_counts(findings: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
     wrong = findings.get("wrong_folder") or []
     return {
         "jpeg_with_raw": len(findings.get("jpeg_with_raw") or []),
+        "heic_with_jpeg": len(findings.get("heic_with_jpeg") or []),
         "duplicates_to_remove": sum(len(g.get("remove") or []) for g in findings.get("duplicates") or []),
         "near_duplicates_to_remove": sum(len(g.get("remove") or []) for g in findings.get("near_duplicates") or []),
         "reimported_export": len(findings.get("reimported_export") or []),
@@ -239,7 +312,7 @@ def cleanup_plan(result: dict[str, Any], photos: list[dict[str, Any]] | None,
     pairs = findings.get("jpeg_with_raw") or []
     safe = [f for f in pairs if not f.get("check")]
     to_check = [f for f in pairs if f.get("check")]
-    movable = [f for f in pairs if not f.get("raw_missing") and set(f.get("jpeg_has") or []) & set(TRANSFERABLE)]
+    movable = [f for f in pairs if transferable(f)]
     step("pairs_transfer", "Sterne, Stichwörter und Alben vom JPEG aufs RAW übertragen", len(movable),
          "jpeg_raw_transfer(confirm=true)", "wiederholen, bis remaining 0 ist")
     step("pairs_remove", "JPEGs neben ihrem RAW entfernen", len(safe),
@@ -249,11 +322,22 @@ def cleanup_plan(result: dict[str, Any], photos: list[dict[str, Any]] | None,
     movable_ids = {f["id"] for f in movable}
     rest = [f for f in to_check if f["id"] not in movable_ids]
     reasons: Counter[str] = Counter(
-        k for f in rest for k in (["raw_missing"] if f.get("raw_missing") else f.get("jpeg_has") or ["?"]))
+        k for f in rest for k in (["raw_missing"] if f.get("raw_missing") else ["uncertain"] if f.get("uncertain")
+                                  else f.get("jpeg_has") or ["?"]))
     step("pairs_check", "JPEGs neben RAW, die einen Blick brauchen", len(rest),
          "catalog_audit_results(kind='jpeg_with_raw')", "von Hand entscheiden (Sammlung '… – erst prüfen')",
-         because={{"raw_missing": "RAW-Datei fehlt", "?": "ohne Angabe"}.get(k) or PAIR_LABELS.get(k, k): n
+         because={{"raw_missing": "RAW-Datei fehlt", "?": "ohne Angabe",
+                   "uncertain": "nur am Namen oder an der Sekunde als Paar erkannt"}.get(k) or PAIR_LABELS.get(k, k): n
                   for k, n in reasons.most_common()} or None)
+    heic = findings.get("heic_with_jpeg") or []
+    heic_movable = [f for f in heic if transferable(f)]
+    heic_safe = [f for f in heic if not f.get("check")]
+    step("heic_transfer", "Sterne, Stichwörter und Alben vom JPEG aufs HEIC übertragen", len(heic_movable),
+         "jpeg_raw_transfer(kind='heic_with_jpeg', confirm=true)", "wiederholen, bis remaining 0 ist")
+    step("heic_remove", "JPEG-Kopien neben ihrem HEIC entfernen (iPhone)", len(heic_safe),
+         "catalog_audit_collections(kind='heic_with_jpeg', confirm=true)",
+         "in Lightroom die Sammlung 'JPEG neben HEIC – entfernen' öffnen, alles markieren, vom Datenträger löschen",
+         size(heic_safe), to_check=len(heic) - len(heic_safe) or None)
     dup = [r for g in findings.get("duplicates") or [] for r in g.get("remove") or []]
     step("duplicates", "Bestätigte Duplikate entfernen", len(dup),
          "duplicate_folders(), dann catalog_audit_collections(kind='duplicates', confirm=true)",
@@ -269,6 +353,14 @@ def cleanup_plan(result: dict[str, Any], photos: list[dict[str, Any]] | None,
     junk = findings.get("non_photo") or []
     step("non_photo", "Screenshots, Messenger-Bilder und Downloads aussortieren", len(junk),
          "catalog_audit_collections(kind='non_photo', confirm=true)", "durchsehen, Unnötiges löschen", size(junk))
+    clips = findings.get("live_photo_video") or []
+    step("live_photo_video", "Live-Photo-Videos neben ihren Fotos (Geschmackssache)", len(clips),
+         "catalog_audit_collections(kind='live_photo_video', confirm=true)",
+         "entscheiden, ob die kurzen Clips bleiben; wenn nicht, die Sammlung vom Datenträger löschen", size(clips))
+    edited = findings.get("iphone_edited") or []
+    step("iphone_edited", "iPhone: bearbeitete Fassung und Original nebeneinander", len(edited),
+         "catalog_audit_collections(kind='iphone_edited', confirm=true)",
+         "beide Sammlungen vergleichen und je Foto entscheiden, welche Fassung bleibt", size(edited))
     wrong = findings.get("wrong_folder") or []
     wrong_year = [f for f in wrong if level_matches(f, "years")]
     moves = folder_moves(result, photos, None, "years") if wrong_year else []
@@ -286,7 +378,7 @@ def cleanup_plan(result: dict[str, Any], photos: list[dict[str, Any]] | None,
          "in Lightroom 'Metadaten aus Datei lesen', danach die Prüfung wiederholen")
     undated = (findings.get("no_date") or []) + (findings.get("video_no_date") or [])
     step("no_date", "Fotos und Videos ohne Aufnahmedatum", len(undated),
-         "catalog_audit_collections(kind='no_date', confirm=true)",
+         "no_date_overview(), dann catalog_audit_collections(kind='no_date', confirm=true)",
          "in Lightroom 'Metadaten > Aufnahmezeit bearbeiten'; sie lassen sich sonst keinem Jahr zuordnen",
          videos=len(findings.get("video_no_date") or []) or None)
     for s_ in steps:
