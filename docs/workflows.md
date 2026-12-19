@@ -147,6 +147,10 @@ Folders are `JJJJ/JJJJ-MM/JJJJ-MM-TT`; the capture time decides where a photo be
    remove duplicates from the *entfernen* collection yourself. Never move files in Finder or on the NAS directly.
 5. Reading the files for fingerprints needs macOS access to network volumes for the service; if
    `duplicate_files_unreadable` shows up in the summary, allow it in System Settings → Privacy & Security.
+   The same goes for `raw_files_unverified`: for that many JPEG+RAW pairs the RAW file could not be looked at
+   (NAS offline or no access). Repeat the check with the NAS mounted before removing JPEGs. A JPEG whose RAW
+   file is gone, or which holds more work than its RAW, lands in *JPEG neben RAW – erst prüfen*
+   (`check_reason`), never in *entfernen*.
 6. The summary of a finished check has `storage`: GB per capture year on the NAS and `freeable_gb` (duplicates,
    JPEGs next to their RAW, re-imported exports, non-photos), e.g. "removing these frees 380 GB".
 

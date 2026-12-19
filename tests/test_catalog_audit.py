@@ -386,3 +386,39 @@ def test_review_groups_filter_by_level_and_cover_near_duplicates():
     assert [(g["name"], g["photo_ids"]) for g in groups] == [
         ("nahezu gleich – entfernen", ["r"]), ("nahezu gleich – behalten", ["k"])]
     assert ca.review_groups({"findings": findings}, "video_no_date")[0][0]["set"] == "Sonstiges"
+
+
+def test_jpeg_is_kept_for_review_when_the_raw_file_is_gone_or_has_less_work(tmp_path):
+    day = tmp_path / "2020-2029/2021/2021-07/2021-07-14"
+    day.mkdir(parents=True)
+    for name in ("A.CR3", "A.JPG", "B.JPG", "C.CR3", "C.JPG"):  # B.CR3 is in the catalog but not on disk
+        (day / name).write_bytes(b"x")
+    an = ca.Analysis()
+    for stem, t, raw_kw, jpg_kw in (("A", "10:00:00", {}, {}), ("B", "10:00:01", {"r": 5}, {}),
+                                    ("C", "10:00:02", {"kw": 1}, {"r": 5})):
+        an.add(rec(f"raw{stem}", f"{day}/{stem}.CR3", fmt="RAW", t=f"2021-07-14T{t}", **raw_kw))
+        an.add(rec(f"jpg{stem}", f"{day}/{stem}.JPG", fmt="JPG", t=f"2021-07-14T{t}", **jpg_kw))
+    an.finish()
+    pairs = {f["id"]: f for f in an.findings["jpeg_with_raw"]}
+    assert "check" not in pairs["jpgA"]
+    assert pairs["jpgB"]["check_reason"] == "RAW-Datei fehlt"
+    assert pairs["jpgC"]["check_reason"] == "JPEG hat mehr Arbeit als das RAW"  # 5 stars against one keyword
+    summary = an.summary()
+    assert summary["counts"]["jpeg_with_raw_to_check"] == 2 and summary["counts"]["raw_file_missing"] == 1
+    assert "raw_files_unverified" not in summary
+    groups, _ = ca.review_groups({"findings": an.findings}, "jpeg_with_raw")
+    assert groups[0]["photo_ids"] == ["jpgA"] and sorted(groups[1]["photo_ids"]) == ["jpgB", "jpgC"]
+
+
+def test_offline_volume_is_unverified_not_missing():
+    assert ca.raw_file_state("/Volumes/not-mounted/2021/a.cr3") == "unknown"
+    an = ca.Analysis()
+    an.add(rec("raw", "/Volumes/not-mounted/2021/IMG_1.CR3", fmt="RAW"))
+    an.add(rec("jpg", "/Volumes/not-mounted/2021/IMG_1.JPG", fmt="JPG"))
+    an.add(rec("exp", "/Volumes/not-mounted/Export/IMG_1.JPG", fmt="JPG", r=3))  # an export with stars
+    an.finish()
+    assert "check" not in an.findings["jpeg_with_raw"][0]
+    assert an.summary()["raw_files_unverified"] == 2
+    groups, _ = ca.review_groups({"findings": an.findings}, "reimported_export")
+    assert [(g["name"], g["photo_ids"]) for g in groups] == [
+        ("Export wieder importiert", []), ("Export wieder importiert – erst prüfen", ["exp"])]

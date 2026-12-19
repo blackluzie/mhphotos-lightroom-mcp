@@ -1374,8 +1374,9 @@ async def catalog_audit_results(
     keep = the copy with the most work in it, remove = the others), possible_duplicates (same
     shot and similar file name but different bytes; look at them with get_contact_sheet first),
     non_photo (screenshots, messenger pictures, downloads; reasons lists the signs), jpeg_with_raw
-    (the camera's JPEG next to its RAW; check=true when the JPEG has stars/keywords/edits and the
-    RAW has none), reimported_export (a JPEG export of a RAW that came back into the catalog).
+    (the camera's JPEG next to its RAW; check=true with check_reason when the JPEG holds more work than
+    the RAW (stars, keywords, edits) or the RAW's file is missing, so the JPEG is the only copy),
+    reimported_export (a JPEG export of a RAW that came back into the catalog; same check flag).
     year filters by capture year (wrong_folder: the target year); level filters wrong_folder.
     """
     if kind not in catalog_audit.KINDS:
@@ -1411,7 +1412,8 @@ async def catalog_audit_collections(
     panel (Lightroom moves the files and keeps the catalog in order; never move them in Finder).
     duplicates: "Prüfen › Duplikate › entfernen" and "behalten (Gegenstück)"; possible_duplicates
     and the other kinds get one collection each; jpeg_with_raw: "JPEG neben RAW – entfernen" and
-    "– erst prüfen" (JPEGs with work in them). Moves and deletes nothing: the Lightroom SDK
+    "– erst prüfen" (JPEGs with more work than their RAW, or whose RAW file is missing; reimported_export is
+    split the same way). Moves and deletes nothing: the Lightroom SDK
     cannot do either. Additive; running again adds to the same collections. year: only that
     capture year. level (wrong_folder only): year, month, day, decade or no_day, so each kind of
     mistake can be handled on its own. near_duplicates: "nahezu gleich – entfernen" / "– behalten".
