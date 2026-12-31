@@ -40,6 +40,7 @@ NEAR_DUPLICATE_SIZE = 0.01  # copies whose file sizes differ by at most 1 % (oth
 RAW_FORMATS = {"RAW", "DNG"}
 JPEG_FORMATS = {"JPG", "JPEG", "HEIC", "HEIF"}
 HEIC_FORMATS = {"HEIC", "HEIF"}
+JPEG_EXTENSIONS = {".jpg", ".jpeg", ".jpe"}
 RAW_EXTENSIONS = {".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2",
                   ".pef", ".raw", ".3fr", ".iiq", ".x3f"}
 PAIR_TIME_SLACK = 2  # seconds a JPEG may be off its RAW of the same name in the same folder
@@ -547,7 +548,9 @@ class Analysis:
                                uncertain="anderer Dateiname als das RAW (gleiche Sekunde und Kamera)")
                     paired.add(jpg.id)
             heics = [i for i in stills if i.fmt in HEIC_FORMATS]
-            for jpg in (i for i in stills if i.fmt not in HEIC_FORMATS and i.id not in paired) if heics else ():
+            # Lightroom reports some .HEIC files with another format; a second HEIC is a copy, not the JPEG of one
+            for jpg in (i for i in stills if i.fmt not in HEIC_FORMATS and i.id not in paired
+                        and PurePosixPath(i.path).suffix.lower() in JPEG_EXTENSIONS) if heics else ():
                 named = [h for h in heics if same_name(jpg.path, h.path)]
                 if named:
                     heic = max(named, key=lambda h: (h.folder == jpg.folder, h.work))

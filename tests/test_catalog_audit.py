@@ -597,6 +597,8 @@ def test_iphone_jpeg_next_to_heic_edited_version_and_live_photo_clip():
     an.add(rec("h", f"{day}/IMG_1234.HEIC", "2023-08-01T12:00:00", fmt="HEIC", cam="iPhone 14", size=2_000_000))
     an.add(rec("j", f"{day}/IMG_1234.JPG", "2023-08-01T12:00:00", fmt="JPG", cam="iPhone 14", size=3_000_000))
     an.add(rec("e", f"{day}/IMG_E1234.JPG", "2023-08-01T12:00:00", fmt="JPG", cam="iPhone 14", size=2_500_000))
+    # a second copy of the HEIC that Lightroom reports with another format: a duplicate, not its JPEG
+    an.add(rec("copy", f"{day}/IMG_1234-2.HEIC", "2023-08-01T12:00:00", fmt="JPG", cam="iPhone 14", size=2_000_100))
     an.add(rec("v", f"{day}/IMG_1234.MOV", None, fmt="VIDEO", cam=None, size=4_000_000))
     an.add(rec("h2", f"{day}/IMG_2000.HEIC", "2023-08-01T13:00:00", fmt="HEIC", cam="iPhone 14"))
     an.add(rec("j2", f"{day}/IMG_2000.JPG", "2023-08-01T13:00:00", fmt="JPG", cam="iPhone 14", r=4))  # has stars
