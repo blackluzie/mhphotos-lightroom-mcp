@@ -95,11 +95,11 @@ def test_pair_diagnosis_names_why_a_jpeg_is_not_a_pair():
         photo("g.jpg", "JPG", t="2021-01-01T00:00:00"), photo("small.dng", "JPG"),
     ]
     d = ci.pair_diagnosis(photos, examples=1)
-    assert d["jpegs"] == 9 and d["raws"] == 7
+    assert d["jpegs"] == 8 and d["raws"] == 8
     assert d["same_name_same_folder"] == {
         "paired": 1, "other_time_within_2s": 1, "other_time_whole_hours": 1, "other_camera_name": 1,
         "other_serial_number": 1, "no_capture_time": 1}
-    assert d["same_moment_other_name"] == {"same_folder": 2}
+    assert d["same_moment_other_name"] == {"same_folder": 1}
     assert d["formats"][".dng = JPG"] == 1 and d["formats"][".arw = RAW"] == 6
     assert d["examples"]["other_camera_name"] == [{
         "jpeg": "d.jpg", "raw": "d.arw", "folder": "/x/2020-05-01", "jpeg_time": "2020-05-02T08:00:00",

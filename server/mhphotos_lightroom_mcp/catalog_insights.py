@@ -20,6 +20,7 @@ from .catalog_audit import (
     _COPY_SUFFIX,
     JPEG_FORMATS,
     PAIR_LABELS,
+    RAW_EXTENSIONS,
     RAW_FORMATS,
     folder_dates,
     level_matches,
@@ -103,7 +104,7 @@ def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str,
         fmt = str(p.get("fmt") or "").upper()
         name = str(p.get("file") or "")
         formats[f"{PurePosixPath(name).suffix.lower() or '?'} = {fmt or '?'}"] += 1
-        if fmt in RAW_FORMATS:
+        if fmt in RAW_FORMATS or PurePosixPath(name).suffix.lower() in RAW_EXTENSIONS:
             stem = PurePosixPath(name).stem.lower()
             by_name[(p.get("folder") or "", stem)].append(p)
             by_base[(p.get("folder") or "", _COPY_SUFFIX.sub("", stem))].append(p)
