@@ -6,12 +6,12 @@ import plistlib
 import secrets
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from . import private_files
 from .http_service import mhphotos_url, webhook_url
 from .oauth_http import github_settings, validate_redirect
 
@@ -20,7 +20,7 @@ def private_file(path):
     if path.is_symlink():
         raise ValueError(f'Symlink refused: {path}')
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+    if not private_files.is_private_file(info, path):
         raise ValueError(f'Expected an owner-controlled regular file with mode 600: {path}')
     return path.read_bytes()
 
@@ -31,7 +31,7 @@ def write_private(path, data):
         private_file(path)
         return False
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = private_files.open_nofollow(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     with os.fdopen(fd, 'wb') as f:
         f.write(data)
     return True
@@ -124,7 +124,7 @@ def configure(home, repo, python, public_url=None, callbacks=(), secret_source=N
             raise ValueError(f'Symlink directory refused: {directory}')
         if directory.exists():
             info = directory.stat()
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            if not private_files.is_private_dir(info, directory, exact=False):
                 raise ValueError(f'Private directory must be owned and not writable by others: {directory}')
     for path in (config_dir / 'automation-token', home / '.mhphotos-lightroom-mcp/bridge.json'):
         if path.exists() or path.is_symlink():

@@ -81,3 +81,17 @@ def test_catalog_check_holds_the_mac_awake_and_says_so(mac):
     job.thread.join(timeout=10)
     assert job.status()["status"] == "done" and job.status()["keep_awake"] is True
     assert mac[0].ended == ["terminate", "wait"]
+
+
+def test_windows_asks_for_no_sleep_and_takes_it_back():
+    calls = []
+
+    def set_state(flags):
+        calls.append(flags)
+        return 1
+
+    held = keep_awake._windows_start(set_state)
+    assert held and calls == [keep_awake.ES_CONTINUOUS | keep_awake.ES_SYSTEM_REQUIRED | keep_awake.ES_DISPLAY_REQUIRED]
+    keep_awake.stop(held)
+    assert calls[-1] == keep_awake.ES_CONTINUOUS and len(calls) == 2
+    assert keep_awake._windows_start(lambda flags: 0) is None  # Windows refused

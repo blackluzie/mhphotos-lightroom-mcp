@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -54,6 +53,8 @@ HEADERS = {
     "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
 }
+
+from . import private_files
 
 
 def validate_redirect(uri):
@@ -167,14 +168,10 @@ class Provider:
         self.clients = {}
         self.client_db = None
         if client_db:
-            fd = os.open(client_db, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fd = private_files.open_nofollow(client_db, os.O_RDWR | os.O_CREAT)
             info = os.fstat(fd)
             os.close(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) != 0o600
-            ):
+            if not private_files.is_private_file(info, client_db):
                 raise ValueError("Client database requires owner-only mode 600")
             self.client_db = sqlite3.connect(client_db)
             self.client_db.execute(
@@ -777,14 +774,10 @@ def create_http_server():
         os.environ.get("MHPHOTOS_GITHUB_LOGIN") or None,
     )
     path = Path.home() / ".config/mhphotos-lightroom/github-client-secret"
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = private_files.open_nofollow(path)
     with os.fdopen(fd) as handle:
         info = os.fstat(handle.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600
-        ):
+        if not private_files.is_private_file(info, path):
             raise ValueError(
                 "GitHub secret must be an owner-controlled regular file with mode 600"
             )
@@ -792,11 +785,7 @@ def create_http_server():
     if not secret:
         raise ValueError("GitHub secret file is empty")
     parent_info = path.parent.stat()
-    if (
-        parent_info.st_uid != os.getuid()
-        or stat.S_IMODE(parent_info.st_mode) != 0o700
-        or path.parent.is_symlink()
-    ):
+    if not private_files.is_private_dir(parent_info, path.parent) or path.parent.is_symlink():
         raise ValueError("OAuth config directory requires owner-only mode 700")
     provider = Provider(
         issuer, secret, redirects, path.parent / "oauth-clients.sqlite3", github=github

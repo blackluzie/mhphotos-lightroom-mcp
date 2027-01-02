@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,7 +11,7 @@ import httpx
 from mcp.types import ToolAnnotations
 from PIL import Image
 
-from . import server
+from . import private_files, server
 from .bridge import Bridge, BridgeAdapter
 from .hot_folder import HotFolder, write_ready
 from .oauth_http import SCOPE, create_http_server
@@ -99,10 +98,10 @@ def mhphotos_url(value):
 
 def read_webhook_token(home: Path) -> str:
     path = home / WEBHOOK_TOKEN
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = private_files.open_nofollow(path)
     with os.fdopen(fd) as f:
         info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        if not private_files.is_private_file(info, path):
             raise ValueError('n8n webhook token must be owner-controlled, mode 600')
         token = f.read(1024).strip()
     if len(token) != 64 or any(c not in '0123456789abcdef' for c in token):
@@ -269,10 +268,10 @@ def main():
     else:
         os.environ.pop('MHPHOTOS_N8N_WEBHOOK_URL', None)
     path = Path.home() / '.mhphotos-lightroom-mcp/bridge.json'
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = private_files.open_nofollow(path)
     with os.fdopen(fd) as f:
         info = os.fstat(f.fileno())
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or not stat.S_ISREG(info.st_mode):
+        if not private_files.is_private_file(info, path):
             raise ValueError('Unsafe bridge configuration')
         bridge_config = json.loads(f.read(4096))
     if bridge_config.get('url') != 'http://127.0.0.1:47831':

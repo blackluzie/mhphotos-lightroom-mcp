@@ -1,4 +1,5 @@
 import json
+import os
 import plistlib
 
 import pytest
@@ -29,11 +30,11 @@ def test_plan_no_effects_and_apply_is_repeatable(tmp_path):
     before = (bridge.read_bytes(), token.read_bytes())
     run(True)
     assert before == (bridge.read_bytes(), token.read_bytes())
-    assert token.stat().st_mode & 0o777 == 0o600
+    assert os.name == "nt" or token.stat().st_mode & 0o777 == 0o600
     plist = home / 'Library/LaunchAgents/de.mhphotos.lightroom.http.plist'
     agent = plistlib.loads(plist.read_bytes())
     assert agent['ProgramArguments'][2].startswith("exec '")
-    assert agent['EnvironmentVariables']['MHPHOTOS_EXPORT_DIR'].endswith('/Exports')
+    assert agent['EnvironmentVariables']['MHPHOTOS_EXPORT_DIR'].replace('\\', '/').endswith('/Exports')
     run(True, ('https://claude.ai/api/mcp/auth_callback',))
     conf = json.loads((home / '.config/mhphotos-lightroom/desktop.json').read_text())
     assert conf['redirect_uris'] == ['https://client.example/callback', 'https://claude.ai/api/mcp/auth_callback']
@@ -45,9 +46,10 @@ def test_plan_no_effects_and_apply_is_repeatable(tmp_path):
 def test_refuses_issuer_change_and_unsafe_secret(tmp_path):
     home, secret = setup(tmp_path)
     secret.chmod(0o644)
-    with pytest.raises(ValueError, match='mode 600'):
-        configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
-            ['https://client.example/callback'], secret, True, GITHUB)
+    if os.name != 'nt':  # Windows has no mode bits; there the profile folder keeps the secret private
+        with pytest.raises(ValueError, match='mode 600'):
+            configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
+                ['https://client.example/callback'], secret, True, GITHUB)
     secret.chmod(0o600)
     configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
         ['https://client.example/callback'], secret, True, GITHUB)
@@ -108,7 +110,7 @@ def test_n8n_webhook_creates_its_own_token(tmp_path):
     plan = configure(home, tmp_path, tmp_path / 'python', 'https://photos.example', [], secret, True,
         None, 'https://n8n.example/webhook/mhphotos-export-ready')
     assert plan['n8n_webhook_url'] == 'https://n8n.example/webhook/mhphotos-export-ready'
-    assert token.stat().st_mode & 0o777 == 0o600 and len(token.read_text()) == 64
+    assert os.name == "nt" or token.stat().st_mode & 0o777 == 0o600 and len(token.read_text()) == 64
     before = token.read_bytes()
     configure(home, tmp_path, tmp_path / 'python', 'https://photos.example', [], secret, True)
     assert token.read_bytes() == before

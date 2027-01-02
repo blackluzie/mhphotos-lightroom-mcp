@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -300,8 +301,9 @@ def test_fail_closed_configuration(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True, mode=0o700)
     path.write_text("synthetic-test-secret")
     path.chmod(0o644)
-    with pytest.raises(ValueError, match="mode 600"):
-        create_http_server()
+    if os.name != "nt":  # Windows has no mode bits; there the profile folder keeps the secret private
+        with pytest.raises(ValueError, match="mode 600"):
+            create_http_server()
     path.chmod(0o600)
     server = create_http_server()
     assert server.settings.host == "127.0.0.1"
@@ -384,7 +386,7 @@ async def persist_clients(tmp_path):
     removed = Provider(ORIGIN, "synthetic", [], path, github=GITHUB)
     assert await removed.get_client("saved-client") is None
     assert await removed.load_access_token(kept.access_token) is None  # tokens of a removed client are dropped
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600
 
 
 def test_login_lasts_and_slides_with_each_refresh(monkeypatch):

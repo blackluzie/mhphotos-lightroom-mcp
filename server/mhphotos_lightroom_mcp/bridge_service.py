@@ -2,19 +2,19 @@
 import json
 import os
 import signal
-import stat
 import threading
 from pathlib import Path
 
+from . import private_files
 from .bridge import Bridge
 
 
 def main():
     path = Path.home() / '.mhphotos-lightroom-mcp/bridge.json'
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = private_files.open_nofollow(path)
     with os.fdopen(fd) as f:
         info = os.fstat(f.fileno())
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or not stat.S_ISREG(info.st_mode):
+        if not private_files.is_private_file(info, path):
             raise ValueError('Bridge config must be owner-controlled, mode 600')
         config = json.loads(f.read(4096))
     if config.get('url') != 'http://127.0.0.1:47831':

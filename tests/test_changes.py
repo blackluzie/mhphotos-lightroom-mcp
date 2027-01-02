@@ -104,7 +104,7 @@ async def test_audit_log_records_confirmed_changes_only(writes):
     assert e["tool"] == "set_rating" and e["photo_ids"] == ["p2"] and e["before"] == {"p2": {"rating": 3}}
     assert e["undoable"] is True and e["approved_by"] == "flag"
     mode = stat.S_IMODE(os.stat(audit.log_path()).st_mode)
-    assert mode & 0o077 == 0  # owner only
+    assert os.name == "nt" or mode & 0o077 == 0  # owner only (Windows has no such mode bits)
 
 
 async def test_audit_log_survives_damaged_line_and_lists(writes):

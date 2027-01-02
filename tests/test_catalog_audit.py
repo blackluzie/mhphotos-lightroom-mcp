@@ -812,3 +812,11 @@ def test_a_dng_that_lightroom_calls_jpeg_is_not_the_jpeg_of_another_raw():
     an.add(rec("raw2", f"{day}/IMG_0990.DNG", "2022-12-17T12:10:56", fmt="DNG", cam="iPhone 14", size=30_000_000))
     an.add(rec("copy2", f"{day}/IMG_0990-2.dng", "2022-12-17T12:10:56", fmt="JPG", cam="iPhone 14", size=3_000_000))
     assert not _pairs(an)
+
+
+def test_windows_paths_are_read_like_mac_paths():
+    an = ca.Analysis()
+    an.add(rec("ok", r"Z:\Fotos\2020-2029\2021\2021-07\2021-07-14\a.dng"))
+    an.add(rec("bad", r"Z:\Fotos\2020-2029\2019\2019-01\2019-01-01\b.dng"))
+    assert [f["id"] for f in an.findings["wrong_folder"]] == ["bad"]
+    assert an.findings["wrong_folder"][0]["folder"] == "2019/2019-01/2019-01-01"

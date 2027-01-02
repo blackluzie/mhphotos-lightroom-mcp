@@ -441,6 +441,8 @@ class Analysis:
 
     def add(self, rec: dict[str, Any]) -> None:
         self.scanned += 1
+        if "\\" in (rec.get("path") or ""):  # Lightroom on Windows: Z:\Fotos\2024 -> Z:/Fotos/2024, as on a Mac
+            rec["path"] = rec["path"].replace("\\", "/")
         if not rec.get("id") or not self.in_scope(rec):
             return
         if rec.get("vc"):
