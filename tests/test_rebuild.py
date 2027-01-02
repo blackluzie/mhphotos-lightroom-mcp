@@ -34,7 +34,7 @@ def test_plan_no_effects_and_apply_is_repeatable(tmp_path):
     plist = home / 'Library/LaunchAgents/de.mhphotos.lightroom.http.plist'
     agent = plistlib.loads(plist.read_bytes())
     assert agent['ProgramArguments'][2].startswith("exec '")
-    assert agent['EnvironmentVariables']['MHPHOTOS_EXPORT_DIR'].endswith('/Exports')
+    assert agent['EnvironmentVariables']['MHPHOTOS_EXPORT_DIR'].replace('\\', '/').endswith('/Exports')
     run(True, ('https://claude.ai/api/mcp/auth_callback',))
     conf = json.loads((home / '.config/mhphotos-lightroom/desktop.json').read_text())
     assert conf['redirect_uris'] == ['https://client.example/callback', 'https://claude.ai/api/mcp/auth_callback']
@@ -46,9 +46,10 @@ def test_plan_no_effects_and_apply_is_repeatable(tmp_path):
 def test_refuses_issuer_change_and_unsafe_secret(tmp_path):
     home, secret = setup(tmp_path)
     secret.chmod(0o644)
-    with pytest.raises(ValueError, match='mode 600'):
-        configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
-            ['https://client.example/callback'], secret, True, GITHUB)
+    if os.name != 'nt':  # Windows has no mode bits; there the profile folder keeps the secret private
+        with pytest.raises(ValueError, match='mode 600'):
+            configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
+                ['https://client.example/callback'], secret, True, GITHUB)
     secret.chmod(0o600)
     configure(home, tmp_path, tmp_path / 'python', 'https://photos.example',
         ['https://client.example/callback'], secret, True, GITHUB)

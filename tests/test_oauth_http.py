@@ -301,8 +301,9 @@ def test_fail_closed_configuration(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True, mode=0o700)
     path.write_text("synthetic-test-secret")
     path.chmod(0o644)
-    with pytest.raises(ValueError, match="mode 600"):
-        create_http_server()
+    if os.name != "nt":  # Windows has no mode bits; there the profile folder keeps the secret private
+        with pytest.raises(ValueError, match="mode 600"):
+            create_http_server()
     path.chmod(0o600)
     server = create_http_server()
     assert server.settings.host == "127.0.0.1"

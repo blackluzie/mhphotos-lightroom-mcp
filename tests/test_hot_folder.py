@@ -88,7 +88,7 @@ def test_rebuild_hot_folder_needs_n8n(tmp_path):
                   hot_folder=str(home / "Pictures/MHPhotos-Inbox"))
     plan = configure(home, tmp_path, tmp_path / "python", "https://photos.example", [], secret, True,
                      n8n_webhook_url="https://n8n.example/webhook/x", hot_folder=str(home / "Pictures/MHPhotos-Inbox"))
-    assert plan["hot_folder"].endswith("Pictures/MHPhotos-Inbox") and "warning" not in plan
+    assert plan["hot_folder"].replace("\\", "/").endswith("Pictures/MHPhotos-Inbox") and "warning" not in plan
     agents = home / "Library/LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
     (agents / "de.mhphotos.inbox-watcher.plist").write_text("x")
