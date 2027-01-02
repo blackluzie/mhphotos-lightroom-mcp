@@ -209,7 +209,9 @@ Anlass: Der Lauf vom 12.11. fand nur 193 JPEG+RAW-Paare bei rund 268.000 Fotos.
 
 - Paare zusätzlich über den Namen: RAW gleichen Namens im selben Ordner, Zeit höchstens 2 s daneben oder Kamera anders
   geschrieben. Unsicher und damit immer „erst prüfen“: ganze Stunden Abstand, fehlende Zeit, anderer Dateiname bei nur
-  einem RAW und einem JPEG in der Sekunde (kann ein zusammengesetztes HDR-/Panorama-DNG sein), RAW-Endung mit JPEG-Format.
+  einem RAW und einem JPEG in der Sekunde (kann ein zusammengesetztes HDR-/Panorama-DNG sein).
+- Eine Datei mit RAW-Endung ist nie das JPEG eines Paares, auch wenn Lightroom sie als JPEG meldet (Handy-DNGs): Der
+  Lauf vom 31.12. führte so DNG neben DNG als „JPEG neben RAW“. Ebenso zählt als JPEG neben HEIC nur eine JPEG-Endung.
 - `catalog_audit_overview` → `pairs` zeigt, wie viele JPEGs ein RAW ihres Namens im Ordner haben und woran Paare scheitern.
 - iPhone: `heic_with_jpeg` (JPEG-Kopie neben HEIC, Übertragung wie beim RAW), `iphone_edited` (nur zum Vergleichen),
   `live_photo_video` (Clips bis 20 MB neben einem Foto gleichen Namens).

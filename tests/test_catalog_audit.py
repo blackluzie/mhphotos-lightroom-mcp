@@ -582,13 +582,12 @@ def test_pair_of_one_moment_under_two_names_needs_a_look():
     assert found["j"]["match"] == "moment" and found["j"]["check"] and "Dateiname" in found["j"]["check_reason"]
 
 
-def test_a_raw_file_lightroom_calls_a_jpeg_is_never_offered_for_removal():
+def test_a_raw_file_lightroom_calls_a_jpeg_is_not_the_jpeg_of_a_raw():
     day = f"{ROOT}/2010/2010-04/2010-04-05"
     an = ca.Analysis()
     an.add(rec("r", f"{day}/DSC08124.srf", "2010-04-05T14:50:20", fmt="RAW"))
     an.add(rec("d", f"{day}/DSC08124.dng", "2010-04-05T14:50:20", fmt="JPG"))
-    found = _pairs(an)
-    assert found["d"]["check"] and "Dateiendung" in found["d"]["check_reason"]
+    assert not _pairs(an)  # two RAW files of one shot: a copy, whatever Lightroom calls its format
 
 
 def test_iphone_jpeg_next_to_heic_edited_version_and_live_photo_clip():
@@ -802,3 +801,14 @@ async def test_reanalyse_runs_the_kept_records_through_the_rules_again(monkeypat
     assert last["summary"]["photos_considered"] == full["summary"]["photos_considered"]
     assert full["summary"]["counts"]["jpeg_with_raw"] == 2 and last["summary"]["counts"]["jpeg_with_raw"] == 0
     assert ca.record_store().meta()["finished_at"] == full["finished_at"], "the records stay as they were"
+
+
+def test_a_dng_that_lightroom_calls_jpeg_is_not_the_jpeg_of_another_raw():
+    an = ca.Analysis()
+    day = f"{ROOT}/2022/2022-12"
+    an.add(rec("raw", f"{day}/IMG_0988.DNG", "2022-12-17T11:15:00", fmt="DNG", cam="iPhone 14", size=30_000_000))
+    an.add(rec("copy", f"{day}/2022-12-17_11-15-00_887.dng", "2022-12-17T11:15:00", fmt="JPG", cam="iPhone 14",
+               size=3_000_000))
+    an.add(rec("raw2", f"{day}/IMG_0990.DNG", "2022-12-17T12:10:56", fmt="DNG", cam="iPhone 14", size=30_000_000))
+    an.add(rec("copy2", f"{day}/IMG_0990-2.dng", "2022-12-17T12:10:56", fmt="JPG", cam="iPhone 14", size=3_000_000))
+    assert not _pairs(an)

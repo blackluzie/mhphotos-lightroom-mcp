@@ -251,7 +251,9 @@ class _Item:
 
     @property
     def raw(self) -> bool:
-        return self.fmt in RAW_FORMATS
+        # Lightroom reports some .dng files (phone DNGs) as JPEG: by its extension the file is still a RAW,
+        # and next to another RAW of the same second it is a second copy, never that RAW's JPEG
+        return self.fmt in RAW_FORMATS or PurePosixPath(self.path).suffix.lower() in RAW_EXTENSIONS
 
     @property
     def folder(self) -> PurePosixPath:
@@ -492,8 +494,6 @@ class Analysis:
                                  "raw": keep.brief()}
         if match:
             entry["match"] = match
-        if PurePosixPath(jpg.path).suffix.lower() in RAW_EXTENSIONS:  # Lightroom calls a RAW file a JPEG: look first
-            uncertain = uncertain or "Dateiendung eines RAW, aber Lightroom meldet kein RAW-Format"
         if uncertain:
             entry["uncertain"] = uncertain
         state = raw_file_state(keep.path, folders)
@@ -564,7 +564,7 @@ class Analysis:
     def _pairs_by_name(self, paired: set[str], folders: dict[str, bool]) -> None:
         for (folder, stem), items in self._names.items():
             for jpg in items:
-                if jpg.fmt not in JPEG_FORMATS or jpg.id in paired:
+                if jpg.fmt not in JPEG_FORMATS or jpg.raw or jpg.id in paired:
                     continue
                 base = _COPY_SUFFIX.sub("", stem)
                 raws = [i for i in items if i.raw]
