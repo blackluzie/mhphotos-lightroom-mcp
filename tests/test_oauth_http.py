@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -384,7 +385,7 @@ async def persist_clients(tmp_path):
     removed = Provider(ORIGIN, "synthetic", [], path, github=GITHUB)
     assert await removed.get_client("saved-client") is None
     assert await removed.load_access_token(kept.access_token) is None  # tokens of a removed client are dropped
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600
 
 
 def test_login_lasts_and_slides_with_each_refresh(monkeypatch):

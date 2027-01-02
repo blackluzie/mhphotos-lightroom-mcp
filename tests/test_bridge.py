@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -224,7 +225,7 @@ def test_plugin_config_file_is_private(bridge, tmp_path):
     path = write_plugin_config(bridge)
     cfg = json.loads(path.read_text())
     assert cfg == {"url": bridge.url, "token": bridge.token}
-    assert (path.stat().st_mode & 0o077) == 0
+    assert os.name == "nt" or (path.stat().st_mode & 0o077) == 0  # Windows has no such mode bits
 
 
 async def test_roundtrip_editing_tools(bridge, plugin, monkeypatch):

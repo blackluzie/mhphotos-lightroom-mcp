@@ -1,4 +1,5 @@
 import json
+import os
 import plistlib
 
 import pytest
@@ -29,7 +30,7 @@ def test_plan_no_effects_and_apply_is_repeatable(tmp_path):
     before = (bridge.read_bytes(), token.read_bytes())
     run(True)
     assert before == (bridge.read_bytes(), token.read_bytes())
-    assert token.stat().st_mode & 0o777 == 0o600
+    assert os.name == "nt" or token.stat().st_mode & 0o777 == 0o600
     plist = home / 'Library/LaunchAgents/de.mhphotos.lightroom.http.plist'
     agent = plistlib.loads(plist.read_bytes())
     assert agent['ProgramArguments'][2].startswith("exec '")
@@ -108,7 +109,7 @@ def test_n8n_webhook_creates_its_own_token(tmp_path):
     plan = configure(home, tmp_path, tmp_path / 'python', 'https://photos.example', [], secret, True,
         None, 'https://n8n.example/webhook/mhphotos-export-ready')
     assert plan['n8n_webhook_url'] == 'https://n8n.example/webhook/mhphotos-export-ready'
-    assert token.stat().st_mode & 0o777 == 0o600 and len(token.read_text()) == 64
+    assert os.name == "nt" or token.stat().st_mode & 0o777 == 0o600 and len(token.read_text()) == 64
     before = token.read_bytes()
     configure(home, tmp_path, tmp_path / 'python', 'https://photos.example', [], secret, True)
     assert token.read_bytes() == before

@@ -207,6 +207,9 @@ async def test_write_name_dates_to_files_end_to_end(monkeypatch, tmp_path):
     fake = tmp_path / "exiftool"
     fake.write_text(FAKE_EXIFTOOL.format(python=sys.executable))
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    if sys.platform == "win32":  # no shebang there: a .cmd in front of the same script
+        script, fake = fake, tmp_path / "exiftool.cmd"
+        fake.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
     monkeypatch.setattr(file_dates, "exiftool_path", lambda: str(fake))
 
     def refuse(*_args, **_kwargs):  # macOS refuses flags/xattrs of SMB files: the backup must not use copy2
