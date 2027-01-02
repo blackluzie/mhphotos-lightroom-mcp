@@ -3665,18 +3665,21 @@ async def catalog_audit_overview() -> dict[str, Any]:
     Lightroom reports as format per file extension, and examples. no_date = the short form of
     no_date_overview. Read-only, no Lightroom call.
     """
-    saved = catalog_audit.load_result()
-    if not saved:
-        return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
-    snap = catalog_audit.load_snapshot()
-    photos = snap["photos"] if snap and snap.get("finished_at") == saved.get("finished_at") else None
-    out = catalog_insights.overview(saved, photos)
-    if photos:
-        out["pairs"] = await anyio.to_thread.run_sync(catalog_insights.pair_diagnosis, photos)
-        no_date = await anyio.to_thread.run_sync(catalog_insights.no_date_overview, photos, 5)
-        out["no_date"] = {k: no_date[k] for k in ("without", "videos", "photos", "largest_folders")}
-    out["history"] = {scope: h.get("finished_at") for scope, h in sorted(catalog_audit.load_history().items())}
-    return out
+    def build() -> dict[str, Any]:  # reads and walks a 270k-photo snapshot: not on the event loop
+        saved = catalog_audit.load_result()
+        if not saved:
+            return {"error": "No finished catalog check yet. Start one with catalog_audit_start."}
+        snap = catalog_audit.load_snapshot()
+        photos = snap["photos"] if snap and snap.get("finished_at") == saved.get("finished_at") else None
+        out = catalog_insights.overview(saved, photos)
+        if photos:
+            out["pairs"] = catalog_insights.pair_diagnosis(photos)
+            no_date = catalog_insights.no_date_overview(photos, 5)
+            out["no_date"] = {k: no_date[k] for k in ("without", "videos", "photos", "largest_folders")}
+        out["history"] = {scope: h.get("finished_at") for scope, h in sorted(catalog_audit.load_history().items())}
+        return out
+
+    return await anyio.to_thread.run_sync(build)
 
 
 @mcp.tool()

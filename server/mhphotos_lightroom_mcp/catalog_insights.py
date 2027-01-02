@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .catalog_audit import (
+    _COPY_SUFFIX,
     JPEG_FORMATS,
     PAIR_LABELS,
     RAW_FORMATS,
@@ -93,7 +94,8 @@ def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str,
     (same_moment_other_name). formats shows what Lightroom reports per file extension.
     """
     by_name: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    by_folder: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_base: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)  # name without "-2", "(1)", "Kopie"
+    raw_count = 0
     by_moment: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     formats: Counter[str] = Counter()
     jpegs = []
@@ -102,8 +104,10 @@ def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str,
         name = str(p.get("file") or "")
         formats[f"{PurePosixPath(name).suffix.lower() or '?'} = {fmt or '?'}"] += 1
         if fmt in RAW_FORMATS:
-            by_name[(p.get("folder") or "", PurePosixPath(name).stem.lower())].append(p)
-            by_folder[p.get("folder") or ""].append(p)
+            stem = PurePosixPath(name).stem.lower()
+            by_name[(p.get("folder") or "", stem)].append(p)
+            by_base[(p.get("folder") or "", _COPY_SUFFIX.sub("", stem))].append(p)
+            raw_count += 1
             if p.get("t"):
                 by_moment[(p["t"], p.get("cam") or "")].append(p)
         elif fmt in JPEG_FORMATS:
@@ -122,10 +126,11 @@ def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str,
 
     for jpg in jpegs:
         folder, name = jpg.get("folder") or "", str(jpg.get("file") or "")
-        raws = by_name.get((folder, PurePosixPath(name).stem.lower()))
-        if not raws:  # IMG_5-2.jpg next to IMG_5.cr2: only folders with few RAWs are searched name by name
-            near = by_folder.get(folder) or []
-            raws = [r for r in near if same_name(name, str(r.get("file") or ""))] if len(near) <= 2000 else []
+        stem = PurePosixPath(name).stem.lower()
+        # IMG_5-2.jpg next to IMG_5.cr2, or IMG_5.jpg next to IMG_5-2.cr2: looked up, never searched name by
+        # name (a month folder holds thousands of RAWs, and there are 100k+ JPEGs)
+        raws = (by_name.get((folder, stem)) or by_name.get((folder, _COPY_SUFFIX.sub("", stem)))
+                or [r for r in by_base.get((folder, stem)) or [] if same_name(name, str(r.get("file") or ""))])
         if raws:
             raw = next((r for r in raws if r.get("t") == jpg.get("t") and (r.get("cam") or "") == (jpg.get("cam") or "")
                         and (r.get("serial") or "") == (jpg.get("serial") or "")), None)
@@ -150,7 +155,7 @@ def pair_diagnosis(photos: list[dict[str, Any]], examples: int = 5) -> dict[str,
         if same:
             here = next((r for r in same if r.get("folder") == folder), None)
             note(moment, "same_folder" if here else "other_folder", jpg, here or same[0])
-    return {"jpegs": len(jpegs), "raws": sum(len(v) for v in by_folder.values()),
+    return {"jpegs": len(jpegs), "raws": raw_count,
             "same_name_same_folder": dict(named), "same_moment_other_name": dict(moment),
             "formats": dict(formats.most_common(30)), "examples": dict(shown)}
 
